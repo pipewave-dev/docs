@@ -89,56 +89,14 @@ type handleMsg struct {
 | [Shutdown](/docs/embedded/module-api/shutdown/) | Gracefully transfer sessions and shut down Pipewave |
 | [RunMigration](/docs/embedded/module-api/run-migration/) | Apply pending schema migrations explicitly |
 
-## Configuration highlights
+## Configuration and mounting
 
-`go-pkg` adds a few important runtime concepts you should account for in production:
+Runtime configuration keys (`INFO.CONTAINER_ID`, `AUTO_MIGRATION`, `ACTIVE_CONNECTION`,
+`PING_CHECKER`, `OTEL.LOG_LEVEL`, and the rest) are documented in full on the
+[Configuration reference](/docs/embedded/configuration/).
 
-- `INFO.CONTAINER_ID` identifies the current instance for targeted routing and ACK return paths (auto-generated when omitted)
-- `AUTO_MIGRATION` controls whether Pipewave creates or verifies backing storage on startup
-- `ACTIVE_CONNECTION` controls reconnect window behavior, including pending-message TTL
-- `PING_CHECKER` controls server-driven ping/pong liveness detection
-- `OTEL.LOG_LEVEL` controls observability verbosity
-
-See [Configuration](/docs/embedded/configuration/) for the full operational model.
-
-## Mount onto an existing server
-
-If your app already has an `http.ServeMux` or router, you can mount Pipewave under a sub-path using `http.StripPrefix`:
-
-```go
-func main() {
-    pw := pipewave.New(pipewave.PipewaveConfig{ /* ... */ })
-    pw.SetFns(&pwTypes.Fns{ /* ... */ })
-
-    mux := http.NewServeMux()
-    mux.HandleFunc("/api/health", healthHandler)
-    mux.HandleFunc("/api/users", usersHandler)
-
-    mux.Handle("/ws/", http.StripPrefix("/ws", pw.Mux()))
-
-    server := &http.Server{
-        Addr:    ":8080",
-        Handler: mux,
-    }
-    server.ListenAndServe()
-}
-```
-
-> The prefix you strip (`/ws`) must match the path registered on the mux (`/ws/`). Pipewave's internal routes will then be resolved relative to that prefix.
-
-Update the frontend `PipewaveProvider` to point to the new path:
-
-```tsx
-const config = new PipewaveModuleConfig({
-    backendEndpoint: '<your-api-url>/ws',
-    insecure: true,
-    getAccessToken: async () => accessToken.value,
-})
-```
-
-## What's next
-
-- Configure [InspectToken](/docs/embedded/inspect-token/) for your auth system
-- Implement [HandleMessage](/docs/embedded/handle-message/) for your business logic
-- Use the [Module API](/docs/embedded/module-api/send-to-user/) to push messages from your backend
-- Browse working examples at [github.com/pipewave-dev/example](https://github.com/pipewave-dev/example)
+For mounting `pw.Mux()` under a sub-path of an existing `http.ServeMux` with
+`http.StripPrefix`, and for the "what's next" links to `InspectToken`,
+`HandleMessage`, and the Module API, see the
+[Mount onto an Existing Server](/docs/getting-started/quickstart-embedded/#mount-onto-an-existing-server)
+section of the embedded mode quickstart.

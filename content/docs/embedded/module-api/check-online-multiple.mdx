@@ -12,4 +12,4 @@ statuses, aErr := h.i.Services().CheckOnlineMultiple(ctx, []string{"user-1", "us
 // statuses = map[string]bool{"user-1": true, "user-2": false, "user-3": true}
 ```
 
-More efficient than calling `CheckOnline` in a loop — PostgreSQL uses a single `WHERE user_id = ANY($1)` query; DynamoDB queries each user in parallel.
+More efficient than calling `CheckOnline` in a loop — PostgreSQL uses a single `WHERE user_id = ANY($1)` query; DynamoDB issues one query per user in a sequential loop, still avoiding a separate `CheckOnline` round trip per call.
