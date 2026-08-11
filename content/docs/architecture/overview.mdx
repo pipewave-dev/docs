@@ -9,3 +9,105 @@ and routing messages to the right session even when it lives on a different cont
 
 This page maps the major components — transport, session store, routing, and pubsub —
 and how they interact, before the following pages go into each one in detail.
+
+## Network Profile
+
+High-concurrency systems often suffer from memory bloat due to allocating large read/write buffers per connection. Pipewave addresses this with low-level networking paradigms:
+
+- **kqueue / epoll / netpoll** — instead of dedicating a blocking goroutine per connection, Pipewave parks inactive connections in the OS kernel scheduler
+- read/write buffers are only provisioned when a socket fires an active event
+
+This optimization profile is primarily about long-lived **WebSocket** transports. **Long Polling** follows a different cost model: it relies on pending-message buffering and request/response batching per Pipewave instance, so it still consumes queue or buffer resources while waiting to deliver messages.
+
+## Multiplexed Binary Framing
+
+Pipewave transmits payloads using a compact binary frame format. See the [wire protocol reference](/docs/reference/wire-protocol/) for the exact byte layout.
+
+Every frame follows the same compact envelope:
+
+```go
+type WebsocketResponse struct {
+    Id           string
+    ResponseToId string
+    MsgType      MessageType
+    Error        string
+    Binary       []byte
+    AckId        string
+}
+```
+
+By separating `MsgType` from generic `Binary` data:
+
+1. the routing layer knows who should handle the payload without parsing the entire body
+2. multiple logical endpoints can share the same transport
+3. errors are isolated cleanly from the main payload
+
+`ResponseToId` carries the `Id` of the request a frame answers, which is how request/response pairing works. `AckId` is set only on ACK-aware sends, so the receiver can confirm delivery — see the [send-to-user-with-ack](/docs/embedded/module-api/send-to-user-with-ack/) reference.
+
+## Holder-Aware Routing
+
+Pipewave leans on explicit target routing instead of treating pub/sub as a broad fan-out bus for every operation.
+
+- targeted session and user sends prefer the known `holder_id`
+- reconnect and transfer signals use dedicated control messages
+- cross-container ACK resolution routes the completion signal back to the source container
+
+This makes multi-instance behavior more predictable and reduces wasted work on containers that do not own the destination session.
+
+## Temporary Disconnect Buffering
+
+Authenticated sessions can briefly survive transport loss through a bounded reconnect window.
+
+- the session moves into `temp_disconnected`
+- pending outbound frames are stored in the pending-message repository
+- on reconnect, Pipewave drains the buffered frames before exposing the new connection for concurrent sends
+- if the reconnect window expires first, the session state and pending messages are cleaned up
+
+This is designed to survive short network drops and rolling deploy handoffs. It is not a durable offline queue. See [Reconnect and message replay](/docs/architecture/reconnect-replay/) for the full mechanism.
+
+## Reconnect Ordering via Drain Phase
+
+Pipewave runs a drain phase for reconnects:
+
+- a reconnecting transport is not immediately opened to normal concurrent sends
+- buffered messages are delivered first
+- only after draining finishes are regular sends unblocked
+
+This improves ordering during the reconnect window and reduces the chance that fresh messages overtake buffered ones.
+
+## Ping / Pong Liveness
+
+Pipewave performs server-driven transport liveness checks.
+
+- the server periodically sweeps idle connections
+- if a transport has been idle longer than `PING_CHECKER.PING_IDLE_AFTER`, Pipewave sends a ping
+- if no pong arrives before `PING_CHECKER.PONG_TIMEOUT`, the connection is closed and the session lifecycle logic takes over
+
+This transport-level liveness check is separate from any application-level heartbeat message type you define yourself. See [Connection lifecycle](/docs/architecture/connection-lifecycle/) for the full state machine.
+
+## Long Polling Batch Optimization
+
+When environments prevent WebSocket upgrades (strict VPNs, old infrastructure), Pipewave transitions to Long Polling.
+
+To prevent "one HTTP request per message" overhead:
+
+- if a user's pending queue contains multiple messages, the server batches them
+- wraps them into a single binary frame container: `[<msg1>, <msg2>, <msg3>]`
+- the frontend `LongPollingService` unmarshals the batch and dispatches events sequentially
+
+Long polling participates in the same session lifecycle as WebSocket: session inspection exposes `connection_type`, and reconnect draining behavior is aligned across both transports.
+
+That said, long polling should be treated as a compatibility fallback rather than the main performance path. Unlike idle WebSocket sockets managed through `kqueue / epoll / netpoll`, long polling depends on per-instance pending buffers or queue-backed storage to hold messages until the next poll drains them. See [Long-polling fallback](/docs/architecture/long-polling-fallback/) for how the frontend triggers and manages this.
+
+## Distributed Delivery via User ID
+
+Traditional WebSocket management often requires sticky sessions. Pipewave abstracts connection ownership into persisted session metadata, focusing on **User ID + Instance ID + Holder ID** instead.
+
+The architecture is designed to sit alongside a distributed pub/sub bus:
+
+- a send can be routed directly to the container that owns the target session
+- if the session is reconnecting, the message can be buffered for later drain
+- graceful shutdown clears holder ownership and moves authenticated sessions to `transferring`
+- no sticky session configuration is required in the load balancer, though it can still be used as an optimization
+
+See [Scaling Pipewave horizontally](/docs/architecture/scaling/) for the multi-instance deployment model, and [Storage and pubsub adapters](/docs/architecture/adapters/) for the pluggable backends this relies on.

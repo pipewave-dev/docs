@@ -9,3 +9,164 @@ a separate service.
 
 You will install the Go package, wire up authentication and message handling, and mount
 the resulting `http.ServeMux` alongside your existing routes.
+
+## Installation
+
+> Source code: [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg)
+
+```bash
+go get github.com/pipewave-dev/go-pkg
+```
+
+## Minimal Setup
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "net/http"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwPubsub "github.com/pipewave-dev/go-pkg/export/adapters/pubsub/valkey"
+    pwQueue "github.com/pipewave-dev/go-pkg/export/adapters/queue/valkey"
+    pwRepo "github.com/pipewave-dev/go-pkg/export/adapters/repo/postgresql"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+func main() {
+    pw := pipewave.New(pipewave.PipewaveConfig{
+        ConfigStore: pipewave.ConfigFromStruct(pwTypes.EnvType{
+            Info: &pwTypes.InfoT{
+                Env:         "development",
+                ContainerID: "local-1",
+            },
+            AutoMigration: true,
+            AnonymousInstance: &pwTypes.AnonymousInstanceT{
+                Secret: "change-me-in-production",
+            },
+            Cors: &pwTypes.CorsT{
+                Enabled:        true,
+                ExactlyOrigins: []string{"http://localhost:5173"},
+            },
+            PingChecker: &pwTypes.PingCheckerT{
+                PingIdleAfter: 15 * time.Second,
+                PongTimeout:   5 * time.Second,
+            },
+            Valkey: &pwTypes.ValkeyT{
+                PrimaryAddress: "localhost:6379",
+            },
+            Postgres: &pwTypes.PostgresT{
+                CreateTables: true,
+                Host:         "localhost",
+                Port:         5432,
+                DBName:       "pipewave",
+                User:         "pipewave",
+                Password:     "pipewave",
+                SSLMode:      "disable",
+            },
+        }),
+        RepositoryFactory: pwRepo.PostgresRepo,
+        QueueFactory:      pwQueue.QueueValkey,
+        PubsubFactory:     pwPubsub.PubsubValkey,
+    })
+
+    pw.SetFns(&pwTypes.Fns{
+        InspectToken: func(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
+            if token == "" {
+                return "", false, nil, fmt.Errorf("missing token")
+            }
+            return token, false, nil, nil
+        },
+        HandleMessage: &myHandler{i: pw},
+    })
+
+    server := &http.Server{
+        Addr:    ":8080",
+        Handler: pw.Mux(),
+    }
+    server.ListenAndServe()
+}
+```
+
+> All three factories (`RepositoryFactory`, `QueueFactory`, `PubsubFactory`) are required — passing `nil` for any of them panics at startup. `AnonymousInstance.Secret` is also required and must be **identical across all replicas**, because an anonymous session minted by one replica has to verify on whichever replica handles the next request.
+
+## Configuration Highlights
+
+`go-pkg` adds a few important runtime concepts you should account for in production:
+
+- `INFO.CONTAINER_ID` identifies the current instance for targeted routing and ACK return paths (auto-generated when omitted)
+- `AUTO_MIGRATION` controls whether Pipewave creates or verifies backing storage on startup
+- `ACTIVE_CONNECTION` controls reconnect window behavior, including pending-message TTL
+- `PING_CHECKER` controls server-driven ping/pong liveness detection
+- `OTEL.LOG_LEVEL` controls observability verbosity
+
+See [Configuration](/docs/embedded/configuration/) for the full operational model.
+
+## Infrastructure
+
+For horizontally scaled deployments, Pipewave uses:
+
+- **PostgreSQL or DynamoDB** for active-connection and pending-message state
+- **Valkey/Redis-compatible pub/sub** for cross-container signaling
+
+You can run PostgreSQL and Valkey locally with Docker Compose:
+
+```yaml
+services:
+  valkey:
+    image: valkey/valkey:latest
+    ports:
+      - "6379:6379"
+
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+```
+
+## Mount onto an Existing Server
+
+If your app already has an `http.ServeMux` or router, you can mount Pipewave under a sub-path using `http.StripPrefix`:
+
+```go
+func main() {
+    pw := pipewave.New(pipewave.PipewaveConfig{ /* ... */ })
+    pw.SetFns(&pwTypes.Fns{ /* ... */ })
+
+    mux := http.NewServeMux()
+    mux.HandleFunc("/api/health", healthHandler)
+    mux.HandleFunc("/api/users", usersHandler)
+
+    mux.Handle("/ws/", http.StripPrefix("/ws", pw.Mux()))
+
+    server := &http.Server{
+        Addr:    ":8080",
+        Handler: mux,
+    }
+    server.ListenAndServe()
+}
+```
+
+> The prefix you strip (`/ws`) must match the path registered on the mux (`/ws/`). Pipewave's internal routes will then be resolved relative to that prefix.
+
+Update the frontend `PipewaveProvider` to point to the new path:
+
+```tsx
+const config = new PipewaveModuleConfig({
+    backendEndpoint: '<your-api-url>/ws',
+    insecure: true,
+    getAccessToken: async () => accessToken.value,
+})
+```
+
+## What's Next
+
+- Configure [InspectToken](/docs/embedded/inspect-token/) for your auth system
+- Implement [HandleMessage](/docs/embedded/handle-message/) for your business logic
+- Use the [Module API](/docs/embedded/module-api/send-to-user/) to push messages from your backend
+- Browse working examples at [github.com/pipewave-dev/example](https://github.com/pipewave-dev/example)

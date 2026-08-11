@@ -9,3 +9,63 @@ temporarily disconnected rather than closed, and any messages sent to it are buf
 
 This page explains how the reconnect window is configured, what happens to buffered
 messages when the window expires, and how this differs for anonymous connections.
+
+## The message hub
+
+Buffering is implemented by `MessageHubSvc` (`core/service/websocket/msg-hub/`), which combines an in-memory per-container registry with durable storage in `PendingMessageRepo`.
+
+- **`Register(userID, instanceID, onExpired)`** starts a timer for a temp-disconnected session on the container that held it. If a prior registration exists for the same `userID`/`instanceID`, it is cancelled and replaced.
+- **`Deregister`** cancels the timer and removes the entry — called when the session reconnects and resumes on this container.
+- **`Save(ctx, userID, instanceID, wrappedMsg)`** persists one pre-wrapped message via `PendingMessageRepo.Create`, keyed by `userID:instanceID` with the send time as sort key.
+- **`Consume(ctx, userID, instanceID)`** runs `GetAll` (messages ordered by send time, ascending) followed by `DeleteUpTo(maxSendAt)`, and returns the messages. Deleting only up to the timestamp read in `GetAll` — rather than deleting everything — means a message saved by another container between the read and the delete (for example, a concurrent `SendToSession` racing this reconnect) survives instead of being silently dropped. The implementation comment states this explicitly: it "prefers duplicate delivery over message loss."
+
+## What triggers buffering
+
+A message is routed into the message hub instead of being sent directly whenever the mediator layer looks up a session and finds it is not reachable as a live local or remote connection:
+
+- **Session in `transferring`** (`HolderID` cleared during graceful shutdown): `SendToSession` wraps the outgoing message into a `WebsocketResponse` and calls `msgHubSvc.Save`, so it is waiting in `PendingMessageRepo` for whichever container the client reconnects to.
+- **Session in `temp_disconnected` on this container**: the same buffering path applies while the container that held the session still has it registered in the in-memory hub.
+
+## The reconnect-window timer
+
+The in-memory registry's TTL is **not** the `ACTIVE_CONNECTION.PENDING_MSG_TTL` config value directly. It is computed in `msgHubSvc`'s constructor as:
+
+```go
+ttl: cfg.HeartbeatCutoff + time.Minute, // ensure pending messages live at least until the next expected heartbeat
+```
+
+So the in-memory timer that decides when a temp-disconnected registration expires is `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF + 1 minute`. Separately, `ACTIVE_CONNECTION.PENDING_MSG_TTL` controls how long a persisted pending-message row is allowed to live in Postgres or DynamoDB (each repository sets the row's expiry to `time.Now().Add(PendingMsgTTL)`). Config validation requires `PendingMsgTTL >= HeartbeatCutoff`, and if left at zero, `PendingMsgTTL` defaults to `HeartbeatCutoff * 2`.
+
+If the in-memory timer fires before the client reconnects, `onExpired` runs and the registry entry is removed — the session's temp-disconnect window on that container is over. Buffered messages in the repository are cleaned up separately, either by the reconnect's `Consume` call or by the periodic `CleanUpExpiredPendingMessages` / `CleanUpExpiredConnections` housekeeping.
+
+## Reconnecting to a different container
+
+Because `HolderID` can be cleared (graceful shutdown) or point at a container that is no longer reachable, a client's reconnect may land on a different container than the one that registered the temp-disconnect timer. `WsService.ResumeSession(ctx, targetContainerID, userID, instanceID)` exists specifically for this: the container that accepts the reconnect notifies the container that was holding the timer (via the pubsub broadcast layer if it's a different container, or directly if it is the same one) so that container can deregister its timer instead of letting it expire and treating the session as gone.
+
+## Ordering: the drain phase
+
+On reconnect, a session does not immediately accept new concurrent sends. The `DrainableConn` interface (`core/service/websocket/2.connection_type.go`) defines the pattern used to enforce ordering:
+
+```go
+dc.BeginDrain()            // acquire exclusive lock — all Send() calls block
+defer dc.EndDrain()        // release lock — blocked Send() calls proceed after pending
+for _, msg := range pending {
+    dc.SendDirect(msg)     // write directly, bypasses drainMu to avoid deadlock
+}
+```
+
+`BeginDrain` blocks concurrent `Send()` calls, the buffered messages retrieved from `Consume` are written with `SendDirect` (which bypasses the same lock to avoid deadlocking against itself), and only after `EndDrain` releases the lock do new sends reach the client. This ordering reduces — though the source does not claim it eliminates — the chance that a freshly sent message overtakes a buffered one that was sent earlier.
+
+## Shutdown and in-flight timers
+
+`MessageHubSvc.Shutdown()` waits a fixed one-second grace period (`shutdownReconnectGracePeriod`), then cancels every outstanding in-memory timer and clears the registry, logging a warning that lists the sessions whose timers were cancelled before expiry. Cancelling the timer does not delete already-persisted pending messages — those remain in `PendingMessageRepo` until a reconnect consumes them or a separate cleanup pass expires them.
+
+## Anonymous connections
+
+The buffering and `ResumeSession` machinery described above applies to **authenticated** sessions. Anonymous connections are closed immediately on shutdown (`closeAllAnonymousConnections`) with no transferring state and no message-hub registration — there is no reconnect window for them in the source.
+
+## What this means in practice
+
+- Buffering is bounded and per-session, not a durable queue: it exists to smooth over brief network drops and rolling-deploy handoffs.
+- A client that reconnects within the window gets its buffered messages delivered, in order, before any new sends — see [Connection lifecycle](/docs/architecture/connection-lifecycle/) for how a session enters `temp_disconnected` or `transferring` in the first place.
+- A client that does not reconnect within `HeartbeatCutoff + 1 minute` loses its in-memory registration; whether its already-buffered messages are still fetchable depends on `PENDING_MSG_TTL` and whether cleanup has run.

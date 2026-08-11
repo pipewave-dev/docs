@@ -9,3 +9,85 @@ from their application servers.
 
 You will start the container alongside Valkey and PostgreSQL, register a webhook
 receiver on your backend, and verify a client can connect and exchange messages.
+
+> Prerequisites: Docker (for Valkey + Postgres), and a checkout of [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg) to run the binary and the reference backend.
+
+## 1. Start dependencies
+
+```bash
+docker compose up -d valkey postgres
+```
+
+> `valkey` is a local build (`build: ./.docker/valkey`), not a pulled image — the first run compiles it, so expect this step to take longer than a plain `docker compose pull` would suggest.
+
+## 2. Run a callback receiver (your backend stand-in)
+
+pipewave delivers events to a single callback URL. The repo ships a [minimal stdlib-only receiver](https://github.com/pipewave-dev/go-pkg/tree/main/examples/rest-backend) you can use as a porting reference:
+
+```bash
+go run ./examples/rest-backend -addr :9000
+```
+
+## 3. Run pipewave-server
+
+```bash
+go run ./cmd/pipewave-server -config server-config.example.yaml
+```
+
+On first boot it:
+
+1. generates an Ed25519 signing key file (default `webhook_ed25519.key`, `0600` perms) — **skipped entirely** when `SIGNATURE.MODE: disabled`, in which case no key file is created at all
+2. runs database migrations
+3. runs the callback ping boot check, if `CALLBACKS.PING.ENABLED: true` — a failure here is fatal
+
+It then listens on `:8080` (client) and `:8081` (admin).
+
+## Minimal configuration
+
+The `SERVER:` section lives in the same YAML file(s) as the core config. A minimal starting point:
+
+```yaml
+SERVER:
+  CLIENT_ADDR: ":8080"
+  ADMIN_ADDR: ":8081"
+  API_KEYS: ["change-me"]      # admin API bearer keys
+  REPOSITORY: "postgres"        # postgres | dynamodb
+  AUTH:
+    MODE: "webhook"             # webhook | jwt
+  CALLBACKS:
+    BASE_URL: "http://localhost:9000/pipewave/callback"
+    HANDLE_MESSAGE:
+      MODE: "sync"              # sync | forward | disabled
+```
+
+See [Configuration](/docs/server/configuration/) for every key.
+
+## 4. Try it
+
+Fetch the webhook public key from the admin port (your receiver uses this to verify callback signatures):
+
+```bash
+curl -H "Authorization: Bearer change-me" \
+  http://localhost:8081/api/v1/webhook/public-key
+```
+
+> With `SIGNATURE.MODE: disabled` this returns **404** `{"error":"webhook signature is disabled"}` — there is no key to fetch, and callbacks arrive unsigned.
+
+Send a message to a user (admin port, Bearer auth, base64 payload):
+
+```bash
+curl -X POST http://localhost:8081/api/v1/messages/user \
+  -H "Authorization: Bearer change-me" \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"UserA","msg_type":"NOTIFICATION","payload":"aGVsbG8="}'
+```
+
+Browsers/mobile clients connect to the client port (`:8080`) exactly as in embedded mode — see the [React SDK](/docs/sdk/react/) or [Vanilla SDK](/docs/sdk/vanilla/) reference.
+
+## Build the container
+
+```bash
+docker build -t pipewave-server:dev .
+```
+
+Next: [Webhooks](/docs/server/webhook/) and [Admin REST API](/docs/server/rest-admin-api/).

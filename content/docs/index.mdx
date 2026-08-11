@@ -6,3 +6,97 @@ description: Pipewave is an open-source real-time messaging engine for Go that a
 Pipewave is an open-source real-time messaging engine for Go. You send messages to a
 user, and Pipewave delivers them to every session that user has open, across every
 server instance — without sticky sessions.
+
+Pipewave is a production-ready realtime stack for **Go backends** and **TypeScript
+frontends** — React, Vue, or no framework at all. It combines binary wire framing,
+targeted multi-instance routing, temporary disconnect buffering, and first-class
+developer tooling.
+
+## Prerequisites
+
+| Requirement | Version | Notes |
+|-------------|---------|-------|
+| **Go** | 1.21+ | Backend runtime |
+| **Node.js** | 18+ | Frontend build toolchain |
+| **React** / **Vue** | 19+ / 3+ | Only for the matching adapter; neither is required |
+| **TypeScript** | 5.0+ | Recommended, not required |
+| **Valkey / Redis** | 7.0+ | PubSub for multi-instance deployments |
+| **PostgreSQL** | 14+ | Connection store and pending-message persistence (or DynamoDB via adapter) |
+
+## Why Pipewave?
+
+- **Multiplexed Protocol** — Send typed messages (`Type` + binary `Data`) over a single connection
+- **User-Based Addressing** — Send to users, not connections. All devices receive the message automatically
+- **Resilient Session Lifecycle** — Authenticated sessions can enter `temp_disconnected`, buffer messages briefly, and resume safely
+- **Graceful Handoffs** — Shutdown transitions sessions to `transferring` so reconnecting clients can land on a new container
+- **Horizontally Scalable** — Holder-aware routing and cross-container ACK resolution reduce unnecessary fan-out
+- **Automatic Resilience** — Server-driven ping/pong liveness, auto-reconnect, and Long Polling fallback
+- **Multiple Frontend Adapters** — React hooks, Vue composables, or a framework-neutral client, all sharing one transport. Dynamic request headers, custom instance IDs, and a React debugger UI
+
+### How Does Pipewave Compare?
+
+| Feature | Pipewave | Socket.io | Centrifugo | Pusher |
+|---------|----------|-----------|------------|--------|
+| **Protocol** | Binary | JSON + Binary | JSON + Protobuf | JSON |
+| **Addressing** | User-based | Connection-based | Channel-based | Channel-based |
+| **Backend Language** | Go | Node.js | Go | Hosted / Multi |
+| **Frontend SDK** | React / Vue / Vanilla | Framework-agnostic | Framework-agnostic | Framework-agnostic |
+| **Sticky Sessions** | Not required | Required (default) | Not required | N/A (hosted) |
+| **Long Polling Fallback** | Automatic | Automatic | SockJS option | Automatic |
+| **Self-hosted** | Yes | Yes | Yes | No (SaaS) |
+| **Multiplexed Types** | Built-in | Manual namespaces | Channels | Channels |
+
+Pipewave is ideal when you need **user-based messaging** with a **Go backend**, with
+safer reconnect behavior out of the box.
+
+## Quick Overview
+
+### Backend (Go)
+
+```go
+pw := pipewave.New(pipewave.PipewaveConfig{
+    ConfigStore:       pipewave.ConfigFromStruct(pwTypes.EnvType{ /* ... */ }),
+    RepositoryFactory: pwRepo.PostgresRepo,
+    QueueFactory:      pwQueue.QueueValkey,
+    PubsubFactory:     pwPubsub.PubsubValkey,
+})
+
+pw.SetFns(&pwTypes.Fns{
+    InspectToken:  inspectToken,
+    HandleMessage: &myHandler{i: pw},
+})
+
+http.ListenAndServe(":8080", pw.Mux())
+```
+
+### Frontend (React)
+
+```tsx
+usePipewaveMessage('CHAT_INCOMING_MSG', async (data: Uint8Array) => {
+    const payload = decode(data) as ChatIncomingMsg
+    // handle message...
+})
+
+const { send } = usePipewaveSend()
+const { status, transport, isSuspended, resetRetryCount } = usePipewaveConnectionInfo()
+```
+
+## Resources
+
+| | Link |
+|---|---|
+| **Backend (Go)** | [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg) |
+| **Frontend SDK** | [github.com/pipewave-dev/node-client](https://github.com/pipewave-dev/node-client) |
+| **npm — React** | [@pipewave/react](https://www.npmjs.com/package/@pipewave/react) |
+| **npm — Vue** | [@pipewave/vue](https://www.npmjs.com/package/@pipewave/vue) |
+| **npm — Vanilla** | [@pipewave/vanilla](https://www.npmjs.com/package/@pipewave/vanilla) |
+| **npm — Core** | [@pipewave/core](https://www.npmjs.com/package/@pipewave/core) |
+| **Examples** | [github.com/pipewave-dev/example](https://github.com/pipewave-dev/example) |
+
+## Next Steps
+
+- Read the [Core Concepts](/docs/getting-started/concepts/) to understand how Pipewave works
+- Follow the [Tutorial](/docs/guides/tutorial-echo/) to build a complete chat app end-to-end
+- Follow the [Embedded Quickstart](/docs/getting-started/quickstart-embedded/) to set up your Go server
+- Follow the [Server Quickstart](/docs/getting-started/quickstart-server/) to run Pipewave as a standalone service
+- Read the [Architecture](/docs/architecture/overview/) overview for deep technical details

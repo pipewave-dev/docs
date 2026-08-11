@@ -10,3 +10,65 @@ becomes active.
 
 This page walks through each stage — handshake, heartbeat, and close — and the hooks
 your application can observe at each transition.
+
+## Session status
+
+Internally, a session's `WsStatus` is one of three values (`core/domain/value-object/ws/ws_status.go`):
+
+| Status | String value | Meaning |
+|---|---|---|
+| `WsStatusConnected` | `connected` | The session is actively attached to a transport on some container. |
+| `WsStatusTempDisconnected` | `temp_disconnected` | The transport dropped; the session is inside its reconnect window. |
+| `WsStatusTransferring` | `transferring` | The owning container is shutting down; ownership (`HolderID`) has been cleared so any container can claim the reconnect. |
+
+A session's active-connection record (`core/domain/entities/ActiveConnection.go`) also tracks `InstanceID`, `HolderID` (the container currently responsible for it), and `ConnectionType` (`WsConnGobwas` for WebSocket or `WsConnLongPolling`).
+
+## 1. Token issuance and handshake
+
+The client requests a short-lived connection token (`POST /issue-tmp-token`), then opens the transport (`GET /gw` for WebSocket) passing that token. Pipewave calls your `InspectToken` callback to resolve the token to a user identity (or an anonymous session) before the connection is admitted.
+
+## 2. Active / connected
+
+Once admitted, the session is recorded with `Status = connected` and a `HolderID` equal to the container that accepted it (`ActiveConnStore.AddConnection`). From here:
+
+- messages the client sends are routed to your `HandleMessage` callback
+- messages your backend sends via `SendToUser`/`SendToSession` are delivered directly if this container is the holder, or routed to the holder container otherwise
+- `UpdateHeartBeat` refreshes the connection's liveness timestamp
+
+## 3. Liveness: ping/pong
+
+Pipewave performs server-driven liveness checks independent of any application-level heartbeat message you define:
+
+- the server periodically sweeps idle connections
+- if a transport has been idle longer than `PING_CHECKER.PING_IDLE_AFTER`, Pipewave sends a ping
+- if no pong arrives before `PING_CHECKER.PONG_TIMEOUT`, the connection is closed and the standard close/disconnect path runs
+
+## 4. Temporary disconnect
+
+When an authenticated session's transport drops (network blip, tab backgrounded, etc.) without a graceful close, the session transitions to `temp_disconnected` rather than being torn down immediately. See [Reconnect and message replay](/docs/architecture/reconnect-replay/) for exactly how buffering and the reconnect window work during this state.
+
+## 5. Transferring (graceful shutdown)
+
+When a container shuts down, `pw.Shutdown()` runs this sequence for every authenticated connection it holds (`core/service/websocket/mediator/service/3.shutdown.go`):
+
+1. mark the delivery layer as shutting down, so `onClose` skips redundant DB writes
+2. cancel any goroutines blocked waiting on ACKs
+3. close anonymous connections immediately — they carry no session state to preserve
+4. for each authenticated connection: atomically set `Status = transferring` and clear `HolderID` (`UpdateStatusTransferring`), then register the session in the message hub so sends buffer during the handoff
+5. close all authenticated connections last, so that if the DB update in step 4 is slow, the socket stays open long enough to receive and buffer messages until the record is committed
+
+Because `HolderID` is cleared, any container — not just the one that was shutting down — can accept the reconnect and claim the session.
+
+## Connection interfaces
+
+Transports implement a small set of interfaces (`core/service/websocket/2.connection_type.go`):
+
+- `WebsocketConn` — the baseline: `Auth()`, `Send()`, `CoreType()`, `Close()`, `Ping()`
+- `CloseWithReasonConn` — adds `CloseWithReason(code, reason)` for transports with a real close handshake (the gobwas WebSocket server implements this; long polling does not, so callers type-assert and fall back to `Close()`)
+- `DrainableConn` — adds `BeginDrain()` / `SendDirect()` / `EndDrain()`, used to lock out concurrent sends while buffered messages are replayed in order during a reconnect
+
+## Related pages
+
+- [Reconnect and message replay](/docs/architecture/reconnect-replay/) — what happens to buffered messages during `temp_disconnected` and `transferring`
+- [Long-polling fallback](/docs/architecture/long-polling-fallback/) — how the long-polling transport participates in this same lifecycle
+- [Scaling Pipewave horizontally](/docs/architecture/scaling/) — how `HolderID` and the connection store enable cross-container routing
