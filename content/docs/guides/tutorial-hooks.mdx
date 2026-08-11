@@ -10,3 +10,107 @@ multiple pods.
 
 It builds on the echo tutorial and is the right next step once you need your backend
 to push messages on its own initiative rather than only responding to client requests.
+
+## What it demonstrates
+
+### Lifecycle hooks
+
+`New` registers both connection lifecycle hooks. Both notify the affected user's
+other sessions of a session-count update, deliberately delayed 500ms so the
+newly-registered or newly-closed session has settled in the service first:
+
+```go
+pw.Services().OnNewRegister().Register(
+	wsSv.OnNewWsKeyName("notifySessionInfo"),
+	func(conn wsSv.WebsocketConn) error {
+		userID := conn.Auth().UserID
+		if userID == "" {
+			return nil
+		}
+		time.AfterFunc(500*time.Millisecond, func() {
+			h.notifySessionInfoUpdate(context.Background(), userID)
+		})
+		return nil
+	},
+)
+
+pw.Services().OnCloseRegister().RegisterAll(func(auth voAuth.WebsocketAuth) {
+	if auth.UserID == "" {
+		return
+	}
+	time.AfterFunc(500*time.Millisecond, func() {
+		h.notifySessionInfoUpdate(context.Background(), auth.UserID)
+	})
+})
+```
+
+### Message types
+
+`HandleMessage` switches on five client-to-server message types, demonstrating
+different response patterns:
+
+| Type | Behavior |
+|---|---|
+| `ECHO` | echoes the payload back as `ECHO_RESPONSE` |
+| `FIRE_AND_FORGET` | logs the payload, returns no reply |
+| `ERROR_TEST` | returns an error, which the SDK turns into an error frame with the same message type and id |
+| `REQ_RES` | sleeps for up to 6 seconds (based on payload length) before replying, to exercise request/response timing |
+| `PING` | replies `PONG`, echoing the data |
+
+### Server push and multi-pod routing
+
+`StartBroadcasters` runs two goroutines: one calls `SendToAuthenticated` with a fetched
+cat fact every 10 seconds, the other pushes a `NEVER_STOP_CLOCK` tick to a fixed demo
+user. Whether an instance runs these broadcasters at all is controlled by an
+`IS_ACTOR` environment variable read in `main.go`:
+
+```go
+if envBoolOr("IS_ACTOR", false) {
+	fmt.Println("IS_ACTOR=true: starting broadcasters")
+	handler.StartBroadcasters(ctx)
+} else {
+	fmt.Println("IS_ACTOR=false: broadcaster disabled on this instance")
+	// ... serve HTTP instead
+}
+```
+
+This is the example's way of demonstrating that `SendToUser` / `SendToAuthenticated`
+route correctly to a session held by a *different* pod than the one that called
+them — the sending pod does not need to be the pod holding the WebSocket connection.
+
+## Prerequisites
+
+- Docker, for `docker compose up -d`
+- Go, for `go run .`
+- Node.js and pnpm, for the frontend
+- Ports `8080`, `29100`, and `29102` free on your machine
+
+## Steps
+
+1. Start the backend:
+
+   ```sh
+   cd ./backend
+   docker compose up -d
+   go run .
+   ```
+
+2. In a separate terminal, run the frontend:
+
+   ```sh
+   cd ./frontend-react
+   pnpm dev
+   ```
+
+3. Open the frontend in your browser. **Verifiable result:** you see periodic
+   `CAT_FACT` and `NEVER_STOP_CLOCK` pushes arriving without you sending anything —
+   confirming server-initiated push is working — and opening a second browser tab as
+   the same user updates the session info on both after the 500ms delay, confirming
+   the lifecycle hooks fired.
+
+## Next
+
+- [Tutorial: build a chat app](/docs/guides/tutorial-chat/) — combines message
+  handling, server push, and acknowledgment into one application
+- [Scaling Pipewave horizontally](/docs/architecture/scaling/) — the routing model
+  behind the multi-pod behavior this example demonstrates

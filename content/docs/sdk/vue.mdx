@@ -11,3 +11,343 @@ plain values.
 Every composable connects when its component mounts and disconnects when it unmounts,
 with the underlying connection reference-counted so multiple composables never open
 duplicate connections.
+
+## Installation
+
+```bash
+npm install @pipewave/vue @msgpack/msgpack
+```
+
+`@pipewave/vue` pulls in `@pipewave/core` automatically. Requires Vue `^3`.
+
+## Install the plugin
+
+Unlike React's component-level `PipewaveProvider`, Vue wires Pipewave in once as an
+app plugin:
+
+```ts
+// main.ts
+import { createApp } from 'vue'
+import { createPipewavePlugin } from '@pipewave/vue'
+import App from './App.vue'
+
+const app = createApp(App)
+
+app.use(createPipewavePlugin({
+    backendEndpoint: 'api.example.com/pipewave',
+    getAccessToken: () => Promise.resolve(localStorage.getItem('token') ?? ''),
+}))
+
+app.mount('#app')
+```
+
+The config is a `PipewaveConfigInput` — the same shape React uses (see the
+[React SDK](/docs/sdk/react/#pipewaveprovider) for the full options table), so every
+option there applies here too.
+
+`getAccessToken` is required and is called on every connection bootstrap. Return your
+current token; the plugin handles refresh timing by calling this again rather than
+caching.
+
+## Quick example
+
+```vue
+<script setup lang="ts">
+import { ref } from 'vue'
+import { usePipewaveMessage, usePipewaveSend } from '@pipewave/vue'
+import { encode, decode } from '@msgpack/msgpack'
+
+interface ChatMsg { from_user_id: string; content: string }
+
+const messages = ref<ChatMsg[]>([])
+
+usePipewaveMessage('CHAT_INCOMING_MSG', async (data) => {
+    messages.value = [...messages.value, decode(data) as ChatMsg]
+})
+
+const { send } = usePipewaveSend()
+
+async function sendMessage(content: string) {
+    await send({
+        id: crypto.randomUUID(),
+        msgType: 'CHAT_SEND_MSG',
+        data: encode({ to_user_id: 'user_123', content }),
+    })
+}
+</script>
+
+<template>
+    <div v-for="m in messages" :key="m.content">{{ m.from_user_id }}: {{ m.content }}</div>
+</template>
+```
+
+### Show connection status
+
+```vue
+<script setup lang="ts">
+import { usePipewaveConnectionInfo } from '@pipewave/vue'
+
+const { status, isConnected, isSuspended, transport, resetRetryCount } = usePipewaveConnectionInfo()
+</script>
+
+<template>
+    <div>
+        <span>{{ status }}</span>
+        <span>{{ transport === 'ws' ? 'WebSocket' : 'Long Polling' }}</span>
+        <button v-if="isSuspended" @click="resetRetryCount">Retry</button>
+        <button :disabled="!isConnected">Send</button>
+    </div>
+</template>
+```
+
+## Refs, not plain values
+
+This is the main thing to get right. Composables return refs and computed refs, not
+plain values:
+
+```ts
+const { status, isConnected } = usePipewaveConnectionInfo()
+
+// In script: use .value
+if (isConnected.value) { /* ... */ }
+watch(status, (s) => console.log(s))
+
+// In template: Vue unwraps automatically — no .value needed
+```
+
+Destructuring is safe here because the values are already refs — you are copying ref
+objects, not snapshots. This differs from React, where the same destructuring yields
+plain values that re-render the component on change.
+
+Status becomes reactive because the plugin holds a ref of type `WsStatus` and updates
+it from the transport's open, close, error, and max-retry events.
+
+## Differences from the React hooks
+
+Same names, but not identical:
+
+| | React | Vue |
+|---|---|---|
+| Return values | plain values | refs / computed refs — use `.value` in script |
+| `usePipewaveConnectionInfo` | no `reconnect` | has `reconnect` |
+| `usePipewaveMessage` / `usePipewaveError` | `msgType` is a string | accepts a string or a ref of string, re-subscribing on change |
+| `usePipewaveLatestMessage` | returns an object | returns a single ref |
+| `usePipewaveMessageHistory` | returns an object | returns a single ref |
+| Handler timing | handler always sees fresh values, no memoization needed | handler captured at mount — see the caveat below |
+
+Handlers are captured once, at mount, in the Vue composables — unlike the React
+hooks, which always see fresh values. If your handler closes over a value that
+changes, read that value from a ref inside the handler rather than capturing it
+directly.
+
+## usePipewave
+
+All-in-one: connects, subscribes, and returns send controls.
+
+```ts
+usePipewave(
+    onMessage?: Record<string, (data: Uint8Array, id: string) => Promise<void>>,
+    onDataError?: Record<string, (error: string, id: string) => Promise<void>>,
+)
+```
+
+Both parameters are optional.
+
+| Returns | Type | Description |
+|---|---|---|
+| `status` | a ref of `WsStatus` | Reactive connection status |
+| `send` | function | Send a message |
+| `resetRetryCount` | function | Clear the retry counter |
+| `reconnect` | function | Force an immediate reconnect |
+
+```ts
+const { status, send } = usePipewave({
+    CHAT_MSG: async (data, id) => { handle(decode(data)) },
+}, {
+    CHAT_MSG: async (err) => { toast.error(err) },
+})
+```
+
+## usePipewaveConnectionInfo
+
+The preferred way to read connection state.
+
+| Returns | Type |
+|---|---|
+| `status` | a ref of `WsStatus` |
+| `isConnected` | a computed ref of `boolean` |
+| `isReconnecting` | a computed ref of `boolean` |
+| `isSuspended` | a computed ref of `boolean` |
+| `transport` | a computed ref of `'ws'` or `'lp'` |
+| `resetRetryCount` | function |
+| `reconnect` | function |
+
+```ts
+const { isConnected, isSuspended, resetRetryCount } = usePipewaveConnectionInfo()
+```
+
+Note `reconnect` is present here, unlike the React hook of the same name.
+
+`transport` is a computed value over the active transport with no reactive dependency
+on transport changes, so it only re-evaluates when something else in the component
+re-renders. For the exact switch moment, use the `onTransportChange` event callback
+(see [React SDK](/docs/sdk/react/#pipewaveprovider) for the event handler shape,
+which Vue shares).
+
+## usePipewaveSend
+
+Send without subscribing.
+
+```ts
+const { send } = usePipewaveSend()
+await send({ id: crypto.randomUUID(), msgType: 'CHAT_MSG', data: encoded })
+```
+
+## usePipewaveMessage
+
+Subscribe to one message type. Returns nothing.
+
+```ts
+usePipewaveMessage(
+    msgType: string, // or a Ref<string>
+    handler: (data: Uint8Array, id: string) => Promise<void>,
+): void
+```
+
+Passing a ref of string makes the subscription follow it — a `watch` unsubscribes the
+old type and subscribes the new one, without reconnecting the transport:
+
+```ts
+const room = ref('room-general')
+usePipewaveMessage(computed(() => `CHAT_${room.value}`), async (data) => { /* ... */ })
+// changing room.value re-subscribes
+```
+
+## usePipewaveError
+
+Same shape as `usePipewaveMessage`, but for error frames — the handler receives an
+error string instead of bytes. Also accepts a ref of string.
+
+```ts
+usePipewaveError('CHAT_SEND_MSG', async (error, id) => {
+    toast.error(error)
+})
+```
+
+## usePipewaveLatestMessage
+
+Keeps only the most recent decoded message.
+
+```ts
+usePipewaveLatestMessage<T>(
+    msgType: string,
+    decode: (bytes: Uint8Array) => T,
+) // returns a shallow ref of { data: T, id: string, receivedAt: Date } or null
+```
+
+Returns the ref directly, not an object wrapping it:
+
+```ts
+const latest = usePipewaveLatestMessage('PRICE_TICK', (b) => decode(b) as Price)
+// latest.value?.data
+```
+
+`msgType` is a plain string here — no ref support.
+
+## usePipewaveMessageHistory
+
+Accumulates a bounded window of messages.
+
+```ts
+usePipewaveMessageHistory<T>(
+    msgType: string,
+    options: { decode: (bytes: Uint8Array) => T; maxSize: number },
+) // returns a shallow ref of an array of { data: T, id: string, receivedAt: Date }
+```
+
+`maxSize` is required. Once exceeded, the oldest entries are dropped:
+
+```ts
+const messages = usePipewaveMessageHistory('CHAT_INCOMING_MSG', {
+    decode: (b) => decode(b) as ChatMsg,
+    maxSize: 100,
+})
+// messages.value.map(...)
+```
+
+The ref is a shallow ref replaced with a new array on each message, so template
+iteration updates correctly, but mutating `messages.value` in place will not trigger a
+render.
+
+## usePipewaveSendWaitAck
+
+Send and wait for an application-level acknowledgment.
+
+```ts
+usePipewaveSendWaitAck(timeout: number = 5000)
+// returns { sendWaitAck }
+```
+
+```ts
+const { sendWaitAck } = usePipewaveSendWaitAck()
+
+const { ackOk, data } = await sendWaitAck({
+    id: crypto.randomUUID(),
+    msgType: 'PLACE_ORDER',
+    data: encode(order),
+})
+if (!ackOk) toast.error('Order confirmation timed out')
+```
+
+An ack is an incoming frame with the same `msgType` whose `returnToId` equals the
+request `id`. Your backend must send it. This is unrelated to the transport-level
+control code `0xCB` ack — see the
+[wire protocol reference](/docs/reference/wire-protocol/#control-codes-and-the-ack-frame).
+
+As with React, prefer plain HTTP for standalone request-response actions. Reach for
+this when the action belongs to a flow already running over the live connection —
+see the [React SDK's `usePipewaveSendWaitAck`](/docs/sdk/react/#usepipewavesendwaitack)
+for the fuller rationale.
+
+## Also exported
+
+`@pipewave/vue` re-exports the shared helpers, so you do not need `@pipewave/core` as
+a direct dependency: `createPipewaveSchema`, `PipewaveModuleConfig`,
+`toPipewaveModuleConfig`, `WsStatus`, `DEFAULT_RETRY_CONFIG`, and the types
+`MessageCodec`, `PipewaveConfigInput`, `PipewaveModuleConfigProps`, `RetryConfig`,
+`WebsocketEventHandler`.
+
+## Advanced: reaching the transport directly
+
+The plugin provides three injection keys for cases the composables do not cover:
+
+```ts
+import { inject } from 'vue'
+import { PipewaveApiKey, PipewaveHandlerKey, PipewaveStatusKey } from '@pipewave/vue'
+
+const api = inject(PipewaveApiKey)!        // WebsocketApi
+const handler = inject(PipewaveHandlerKey)! // WsEventHandlerUtils
+const status = inject(PipewaveStatusKey)!   // a ref of WsStatus
+```
+
+Injecting `api` directly bypasses the composables' automatic connect/disconnect, so
+manage the lifecycle yourself. See the [Core client](/docs/sdk/core/) page for what
+the transport exposes.
+
+## What Vue does not have
+
+Two React features have no Vue equivalent:
+
+- **No debugger component.** [`PipewaveDebugger`](/docs/guides/debug-panel/) is
+  React-only. For Vue, inspect frames via the `onData` callback or your browser's
+  network panel.
+- **No error boundary.** `PipewaveErrorBoundary` is React-only; use Vue's own
+  `errorCaptured` hook or `app.config.errorHandler`.
+
+The transport, protocol, and messaging API are otherwise identical.
+
+## Related
+
+- [React SDK](/docs/sdk/react/)
+- [Core client](/docs/sdk/core/)
+- [Wire protocol reference](/docs/reference/wire-protocol/)

@@ -12,3 +12,79 @@ The broker must guarantee that a successful publish means the message was durabl
 acknowledged; a broker that can only offer at-most-once delivery with no
 acknowledgment, such as plain Redis/Valkey pub/sub, does not qualify as a callback
 transport.
+
+## Scope: Class 2 events only
+
+Pubsub delivers exactly the same [Class 2 asynchronous events](/docs/server/webhook/)
+as the webhook transport does — `on_new_connection_established`,
+`on_close_connection`, `on_read_error`, `on_write_error`, and `message_received` — and
+nothing else. `inspect_token`, `handle_message` (sync mode), and `on_new_connection`
+are Class 1 (synchronous, response-expected) and are never sent over pubsub; they
+always require an HTTP round trip because pipewave blocks on their response.
+
+This pubsub configuration is also a separate, dedicated instance from any internal
+pubsub fanout pipewave uses between its own server nodes — it exists purely to carry
+callback events to your backend.
+
+## The `Publisher` contract
+
+A broker adapter qualifies as a callback transport only if it satisfies this
+contract:
+
+- `Publish(ctx, subject, payload) error` — returning `nil` MUST mean the broker
+  durably acknowledged the message. An adapter that cannot guarantee this — for
+  example Redis/Valkey pub/sub, which is at-most-once with no acknowledgment — does
+  not qualify as a callback transport.
+- `Healthcheck() error` — `nil` means healthy; a broker health failure surfaces
+  through `/healthz` the same way a webhook backend failure does.
+
+## How delivery works
+
+Emitting an event never blocks the caller — it is enqueued into a fixed 1024-entry
+buffered channel and delivered by a separate goroutine, matching the webhook async
+dispatcher's backpressure behavior. If that queue is full, the event is dropped with a
+rate-limited warning log rather than blocking the WebSocket hot path that called it.
+
+Unlike the webhook async dispatcher, the pubsub transport does **not** retry
+in-memory on publish failure — durability and redelivery become the broker's
+responsibility once `Publish` is called. Each publish is bounded by a fixed 5-second
+timeout.
+
+## Message shape
+
+Pubsub reuses the exact same JSON envelope as webhooks — `{"data": ..., "meta": {
+"sent_at", "id", "event_type" }}`, see [Webhooks](/docs/server/webhook/) for the full
+shape and per-event `data` payloads. There is no separate pubsub-specific schema:
+your subscriber decodes the same envelope a webhook receiver would.
+
+Each event publishes to a subject formed as `<subject_prefix>.<event_type>` — for
+example, with the default prefix, `on_close_connection` publishes to
+`pipewave.events.on_close_connection`.
+
+## Configuration
+
+Pubsub is configured under `SERVER.CALLBACKS`, alongside the webhook settings from
+[Configuration](/docs/server/configuration/):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `CALLBACKS.TRANSPORT` | `webhook` | `webhook` or `pubsub` — selects the Class 2 delivery transport |
+| `CALLBACKS.PUBSUB.DRIVER` | `natsjs` | only `natsjs` is currently supported |
+| `CALLBACKS.PUBSUB.URL` | — (required when `TRANSPORT: pubsub`) | broker connection URL |
+| `CALLBACKS.PUBSUB.STREAM` | `PIPEWAVE_EVENTS` | JetStream stream name |
+| `CALLBACKS.PUBSUB.SUBJECT_PREFIX` | `pipewave.events` | prefix each event is published under |
+
+```yaml
+SERVER:
+  CALLBACKS:
+    TRANSPORT: "pubsub"
+    PUBSUB:
+      DRIVER: "natsjs"
+      URL: "nats://localhost:4222"
+      STREAM: "PIPEWAVE_EVENTS"
+      SUBJECT_PREFIX: "pipewave.events"
+```
+
+The webhook signing and Class 1 synchronous callback settings (`SIGNATURE`,
+`SYNC_TIMEOUT`, `HANDLE_MESSAGE`, `BREAKER`, and so on) still apply unchanged — pubsub
+only replaces how Class 2 events are delivered, not the rest of the callback system.

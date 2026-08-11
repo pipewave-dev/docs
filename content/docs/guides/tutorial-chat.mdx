@@ -9,3 +9,120 @@ messages, typing indicators, and delivery acknowledgment.
 
 It is the most complete of the tutorials, combining message handling, server push, and
 acknowledgment into a single realistic application.
+
+## What it demonstrates
+
+### Message types
+
+| Direction | Type | Payload |
+|---|---|---|
+| client → server | `CHAT_SEND_MSG` | `{to_user_id, content}` |
+| client → server | `CHAT_TYPING` | `{to_user_id}` |
+| server → client | `CHAT_INCOMING_MSG` | `{from_user_id, content, timestamp}` |
+| server → client | `CHAT_USER_TYPING` | `{from_user_id}` |
+| server → client | `CHAT_ACK` | `{ok}` |
+| server → client | `CHAT_FAIL` | `{reason}` |
+
+All payloads are msgpack-encoded structs.
+
+### Sending a message: presence check, forward, acknowledge
+
+`CHAT_SEND_MSG` is handled by checking the recipient's presence with `CheckOnline`
+before forwarding, so the sender learns immediately if delivery is impossible rather
+than the message silently vanishing:
+
+```go
+case MsgTypeChatSendMsg:
+	var msg ChatSendMsg
+	if err := msgpack.Unmarshal(data, &msg); err != nil {
+		slog.Error("Invalid payload", "error", err)
+		return "", nil, nil
+	}
+
+	isOnline, err := h.i.Services().CheckOnline(ctx, msg.ToUserID)
+	if err != nil {
+		return "", nil, nil
+	}
+	if !isOnline {
+		return MsgTypeChatFail,
+			lo.Must(msgpack.Marshal(ChatSendMsgFail{Reason: "User is not online"})), nil
+	}
+
+	err = h.i.Services().SendToUser(ctx, msg.ToUserID, MsgTypeChatIncomingMsg,
+		lo.Must(msgpack.Marshal(ChatIncomingMsg{
+			FromUserID: auth.UserID,
+			Content:    msg.Content,
+			Timestamp:  time.Now().Unix(),
+		})))
+	if err != nil {
+		return MsgTypeChatFail,
+			lo.Must(msgpack.Marshal(ChatSendMsgFail{Reason: "Failed to send message"})), nil
+	}
+
+	// Acknowledge the sender
+	return MsgTypeChatAck, lo.Must(msgpack.Marshal(ChatSendMsgAck{Ok: true})), nil
+```
+
+The reply to the sender (`CHAT_ACK` or `CHAT_FAIL`) is the `HandleMessage` return
+value — this is the synchronous request/reply pattern, distinct from the
+`SendToUser` call used to forward the message to the recipient's own session.
+
+### Typing indicators
+
+`CHAT_TYPING` forwards a `CHAT_USER_TYPING` notification to the target user and
+returns no reply to the sender — a fire-and-forget push in the other direction:
+
+```go
+case MsgTypeChatTyping:
+	var typing ChatTyping
+	if err := msgpack.Unmarshal(data, &typing); err != nil {
+		return "", nil, nil
+	}
+	err = h.i.Services().SendToUser(ctx, typing.ToUserID, MsgTypeChatUserTyping,
+		lo.Must(msgpack.Marshal(ChatUserTyping{FromUserID: auth.UserID})))
+	return "", nil, nil
+```
+
+### Unknown message types
+
+Anything not matching `CHAT_SEND_MSG` or `CHAT_TYPING` falls through to a default
+echo reply carrying the original bytes and a server timestamp — useful for probing
+the connection with an arbitrary message type during development.
+
+## Prerequisites
+
+- Docker, for `docker compose up -d`
+- Go, for `go run .`
+- Node.js and pnpm, for the frontend
+- Ports `8080`, `29105`, and `29106` free on your machine
+
+## Steps
+
+1. Start the backend:
+
+   ```sh
+   cd ./backend
+   docker compose up -d
+   go run .
+   ```
+
+2. In a separate terminal, run the frontend:
+
+   ```sh
+   cd ./frontend-react
+   pnpm dev
+   ```
+
+3. Open the frontend in two browser sessions as two different users and send a
+   message from one to the other. **Verifiable result:** the recipient receives a
+   `CHAT_INCOMING_MSG` with the message content, the sender receives a `CHAT_ACK`
+   confirming delivery, and typing in one session's input shows a typing indicator in
+   the other — confirming both the request/reply acknowledgment path and the
+   fire-and-forget push path are working.
+
+## Next
+
+- [React SDK](/docs/sdk/react/) — the hooks used to build the chat UI
+- [SendToUserWithAck](/docs/embedded/module-api/send-to-user-with-ack/) — a
+  stronger delivery guarantee than the manual online-check-then-send pattern this
+  example uses

@@ -10,3 +10,95 @@ status where applicable.
 
 Use it as a lookup when handling an error response rather than as an introductory
 guide to error handling.
+
+## REST admin API error envelope
+
+Every non-2xx response from the REST admin API (except the one exception below) is:
+
+```json
+{ "error": { "code": "<code>", "message": "..." } }
+```
+
+`code` is the string form of an `aerror.ErrorCode` constant (see below); `message` is
+a human-readable description. The HTTP status matches the code's declared range.
+
+The one exception: `GET /api/v1/webhook/public-key` returns a flat
+`{"error":"<string>"}` on 404, not the nested shape above — a client error parser
+written against the nested shape will break on it.
+
+Auth failure on the admin API specifically returns `401` with code
+`LogicErrMissingAuthHeader`. A `400` for a malformed request body carries code
+`ErrInvalidInput`.
+
+## `aerror.ErrorCode` ranges
+
+Pipewave's Go source (`shared/aerror`) defines a single `ErrorCode` integer type whose
+numeric ranges determine the HTTP status it maps to:
+
+| Range | HTTP status | Purpose |
+|---|---|---|
+| `ErrOrigin` (`1`) | `400` | generic origin/passthrough error |
+| `10`–`99` (`start400`…`end400`) | `400 Bad Request` | invalid input and field validation errors |
+| `2000`–`2999` (`start401`…`end401`) | `401 Unauthorized` | authentication and session errors |
+| `4000`–`4999` (`start403`…`end403`) | `403 Forbidden` | authorization and rate-limit errors |
+| `3000`–`3999` (`start404`…`end404`) | `404 Not Found` | missing records |
+| `6000`+ (`start500`…`end500`) | `500 Internal Server Error` | unexpected/infrastructure errors |
+| `8000`+ (`start500NoTrace`…`end500NoTrace`) | `500 Internal Server Error` | internal errors deliberately not traced/logged with a stack trace |
+
+### Selected codes by range
+
+**400 (validation):** `ErrInvalidInput`, `ErrManyValidation`, `ErrValidateRequired`,
+`ErrValidateLen`, `ErrValidateMin`, `ErrValidateMax`, `ErrValidateEq`,
+`ErrValidateNe`, `ErrValidateLt`, `ErrValidateLte`, `ErrValidateGt`,
+`ErrValidateGte`, `ErrValidateOneOf`, `ErrValidateIndividualNumber`,
+`ErrValidateImageBase64`, `ErrValidatePassword`, `ErrValidateUsername`,
+`ErrValidateEmail`, `ErrValidatePhone`, `ErrValidateUUID`.
+
+**401 (authentication):** `SessionExceededMaxAge`, `LogicErrSessionExpired`,
+`LogicErrUserNeedVerified`, `InvitationTokenInvalid`, `ConfirmationTokenInvalid`,
+`ResetPasswordTokenInvalid`, `RefreshTokenInvalid`, `LogicErrMissingAuthHeader`
+(returned for a missing/invalid admin API key), `LogicErrAccessTokenVerifyFail`,
+`LogicErrSessionHasBeenRevoked`, `LogicErrWrongPassword`,
+`LogicErrAlreadyExistedPassword`, `LogicErrEmailOrPasswordIncorrect`,
+`ErrAccessTokenFormat`, `ErrConfirmationTokenFormat`, `ErrInvitationTokenFormat`,
+`ErrSignupConfirmTokenInvalid`, `ErrEmailUserAlreadyExists`.
+
+**403 (authorization):** `LogicErrRefreshTokenIsExpired`,
+`LogicErrSessionHasBeenRevokedOrExpired`, `LogicErrSessionIsNotExisted`,
+`LogicErrInvalidRefreshToken`, `LogicErrInvalidToken`,
+`LogicRefreshTokenMustUseOnlyOnce`, `RateLimitExceeded`, `InvalidInputSchema`.
+
+**404 (not found):** `RecordNotFound`, `ErrDdbDuplicatedItem`.
+
+**500 (unexpected/infrastructure):** `ErrUnmarshal`, `ErrMarshal`,
+`ErrUnexpectedInput`, `ErrUnexpectedConfig`, `ErrUnexpectedTemplate`,
+`ErrUnexpectedSES`, `ErrUnexpectedRedis`, `ErrUnexpectedDatabase`,
+`ErrUnexpectedDynamoDB`, `ErrUnexpectedBussiness`, `ErrUnexpectedNetwork`,
+`ErrUnexpectedSyscall`, `ErrUnexpectedCodeLogic`,
+`ErrUnexpectedShouldUnreachable`, `ErrUnexpectedWithMsg`,
+`LogicErrDuplicateRecord`, `LogicErrOauth2ClientSecretNotMatch`,
+`LogicErrOauth2PkceCodeVerifierNotMatch`, `ErrUnexpectedPubsub`,
+`ErrServerIsShuttingDown`, `ErrServerAtCapacity`.
+
+**500, not traced:** `ErrPermissionDenied`, `ActionNotAllowed`.
+
+## Webhook delivery errors
+
+These are Go-level errors from the callback delivery path (`server/webhook`), not
+`aerror.ErrorCode` values — they describe why a callback call to your backend failed,
+not why your backend rejected a request:
+
+| Error | Meaning |
+|---|---|
+| `ErrCircuitOpen` | The circuit breaker is currently open; the call was not attempted against your backend at all. |
+| `CallError{Status, Body}` | Your backend answered with a non-2xx status. A `4xx` here is a deliberate rejection (never retried); a `5xx` counts as an infrastructure failure and may be retried per the sync/async retry rules described in [Webhooks](/docs/server/webhook/). |
+
+## Deliberate webhook rejections
+
+When your `inspect_token` or `on_new_connection` webhook handler wants to reject a
+connection, respond `4xx` with `{"error":"your message"}` — that message string is
+surfaced to the end client verbatim. Any other failure mode (timeout, 5xx, transport
+error, open breaker) is sanitized before reaching the client: the client sees only a
+generic message such as `authentication failed`, `connection rejected`, or
+`upstream error`, while full detail goes to the server log. See
+[Webhooks](/docs/server/webhook/) for the complete failure-semantics table.

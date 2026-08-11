@@ -10,3 +10,130 @@ persisted session model.
 
 It also calls out common deployment pitfalls, such as configuration files needing to
 be mounted at the same path for every loader that reads them.
+
+## Container image
+
+`pipewave-server` builds as a multi-stage image on a distroless `nonroot` base,
+`WORKDIR /home/nonroot`.
+
+```bash
+docker build -t pipewave-server:dev .
+```
+
+A ready `pipewave-server` service exists in the repo's `docker-compose.yml`.
+
+## Mount the config at two paths
+
+The single most common deployment trap. Startup reads the same `-config` path through
+two loaders that disagree about absolute paths:
+
+- `server/config.Load` splits directory and base name and reads the literal
+  `/etc/pipewave/config.yaml`.
+- `pipewave.ConfigFromYAML` joins the path onto `"."`, which strips the leading `/`
+  and resolves against the working directory — `/home/nonroot`, per the image's
+  `WORKDIR`.
+
+So one loader looks for `/etc/pipewave/config.yaml` and the other for
+`/home/nonroot/etc/pipewave/config.yaml`. Mount your config at both:
+
+```yaml
+volumes:
+  - ./config.yaml:/etc/pipewave/config.yaml:ro
+  - ./config.yaml:/home/nonroot/etc/pipewave/config.yaml:ro
+  - pipewave-server-data:/home/nonroot
+```
+
+This bit the compose file too, and it is the first thing to check when writing your
+own Kubernetes manifest. These historically resolved to the same file only because
+there was no `WORKDIR` and cwd was `/`.
+
+Two related details from the same compose file:
+
+- `command:` re-passes `-config`, which overrides the value in `ENTRYPOINT`. Go's
+  `flag` package lets the later value win. That is intentional — it is how the
+  docker-overrides layer is added.
+- `extra_hosts: ["host.docker.internal:host-gateway"]` is needed on native Linux
+  Docker Engine to reach a callback backend on the host. Docker Desktop resolves that
+  name already.
+
+`APP_`-prefixed environment overrides do not currently work for nested fields, despite
+being documented elsewhere. The env-var callback trims the `APP` prefix before
+converting double underscores to dots, leaving a stray leading underscore. Use config
+files for nested values.
+
+## Signing key persistence
+
+On first boot the server writes the Ed25519 signing key to
+`CALLBACKS.SIGNING_KEY_FILE` (default `webhook_ed25519.key`) in the working directory
+(`/home/nonroot`). Mount a named volume there so the key survives container
+recreation — otherwise every recreate rotates the key and existing receivers reject
+callbacks until they re-fetch the public key.
+
+## Migrations
+
+`AUTO_MIGRATION: true` (and `RunMigration()`, which the binary always calls at boot)
+creates tables before listening. Boot is fatal on migration failure.
+
+There is a second fatal boot path: when `CALLBACKS.PING.ENABLED: true`, the boot check
+pings your callback backend once before serving, and a failure exits the process.
+Since `PING.BOOT_CHECK` is forced on whenever ping is enabled, you cannot opt out.
+Enabling ping therefore makes your backend a hard startup dependency of
+`pipewave-server`.
+
+## Backend health and shutdown
+
+The server watches your callback backend and can act on it. This changes how the
+container behaves under an orchestrator, so it is worth configuring deliberately.
+
+### How "unhealthy" is decided
+
+Either of these marks the backend unhealthy:
+
+- **Consecutive ping failures** reach `CALLBACKS.PING.FAIL_THRESHOLD` (default `3`),
+  when ping is enabled.
+- **The circuit breaker stays open** for `CALLBACKS.BREAKER_OPEN_SHUTDOWN`. Disabled by
+  default (`0s`); set a duration to enable this path.
+
+### What happens next
+
+| `CALLBACKS.UNHEALTHY_ACTION` | Behavior |
+|---|---|
+| `log-only` (default) | logs an error and keeps serving |
+| `shutdown` | logs, then shuts the server down through the normal graceful path |
+
+On the `shutdown` path the process exits with code `1`, not `0`. That distinction is
+what makes `restartPolicy: OnFailure` or systemd `Restart=on-failure` behave as you
+want — a backend-triggered shutdown reads as a failure, while an operator-initiated
+`SIGTERM` still exits `0`.
+
+### `/healthz` reflects your backend too
+
+`/healthz` is not just core health. It returns whether the core is healthy **and**
+either there is no extra health function or that extra health function also reports
+healthy, and `pipewave-server` wires that extra health function to the backend health
+monitor. So if your callback backend is unreachable, `/healthz` returns 503 even
+though the pipewave core is completely fine.
+
+Plan probes accordingly:
+
+- As a **readiness** probe this is usually what you want — stop sending traffic to a
+  pod that cannot reach its backend.
+- As a **liveness** probe it is dangerous. A backend outage will fail every pod's
+  liveness check at once and put the whole deployment into a restart loop, even though
+  restarting fixes nothing.
+
+## Key rotation
+
+Rotating the signing key means replacing the key file (or volume), then re-fetching
+the public key in every receiver from `GET /api/v1/webhook/public-key`.
+
+## Graceful shutdown
+
+On `SIGINT`/`SIGTERM`: HTTP servers stop accepting, then the core drains
+(`Shutdown()`), then the in-memory async webhook queue flushes best-effort — a 30s
+overall deadline.
+
+## Not yet supported
+
+By design, these are not yet supported: Prometheus `/metrics`, single-port mode, and a
+durable (Valkey-backed) async retry queue.

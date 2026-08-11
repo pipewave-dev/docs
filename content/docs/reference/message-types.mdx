@@ -9,3 +9,40 @@ This page lists each reserved type, its byte value, and the frame shape it carri
 
 Application message types never collide with these, since reserved types travel on an
 internal path and are never surfaced to your message handler.
+
+## Reserved message types
+
+Pipewave's Go source defines a `MessageType` string type with three reserved
+constants:
+
+| Constant | Value | Wire encoding |
+|---|---|---|
+| `MessageTypeHeartbeat` | `"\x00hb"` | control frame, control code `0xCA` |
+| `MessageTypeAck` | `"\x00ack"` | control frame, control code `0xCB` |
+| `MessageTypeError` | `"error"` | ordinary `msgType` frame (not a control frame) |
+
+`MessageTypeHeartbeat` and `MessageTypeAck` both begin with a `\x00` byte, a value no
+UTF-8-encoded application message type can produce, so a user-defined type can never
+collide with them. On the wire they are not sent as `msgType` bytes at all — they are
+encoded as control frames (`msgType` length byte `0`, followed by a single control-code
+byte) as described in the [wire protocol reference](/docs/reference/wire-protocol/).
+
+`MessageTypeError` is deliberately different: it identifies a server-generated
+protocol-error response (for example, an undecodable request), but it is encoded as a
+normal, non-empty `msgType` frame rather than a control frame. The comment in source
+explains why: an empty `msgType` is treated as a control frame on encode, so
+`MessageTypeError` exists specifically to give error responses a non-empty `msgType`
+and keep them out of the control-frame path.
+
+## How these surface to application code
+
+- **Heartbeat and ack frames** are consumed by the transport layer and never reach
+  your `HandleMessage` implementation or an SDK's `onMessage` callback for an
+  application message type.
+- Client SDKs use the ack control frame internally to implement
+  `sendWaitAck` / `SendToUserWithAck` / `SendToSessionWithAck` — see the
+  [wire protocol reference](/docs/reference/wire-protocol/) for the frame fields
+  involved (`ackId`, `responseToId`).
+- Application message types (the strings you pass as `msgType` when sending, and
+  switch on in `HandleMessage`) are always ordinary, non-empty strings distinct from
+  the three reserved values above.
