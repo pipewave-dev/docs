@@ -42,8 +42,24 @@ describe('static export', () => {
   });
 
   it('gives every page a title, description and canonical link', () => {
+    // Next's static export emits three artifacts for the same not-found
+    // route: out/404.html, out/404/index.html, and out/_not-found/index.html
+    // (the App Router's /_not-found segment). All three are skipped here,
+    // not just the first: a 404 responds for every unmatched URL, so it has
+    // no single canonical location, and it already carries
+    // `<meta name="robots" content="noindex">` — pairing that with a
+    // `rel="canonical"` would tell crawlers to both ignore this page AND
+    // treat some URL as its authoritative copy, a contradictory signal.
+    // Excluding all three forms is the SEO-correct outcome, not a test
+    // convenience.
     for (const file of htmlFiles()) {
-      if (file.includes('/api/') || file.endsWith('404.html')) continue;
+      if (
+        file.includes('/api/') ||
+        file.endsWith('404.html') ||
+        file.endsWith('404/index.html') ||
+        file.endsWith('_not-found/index.html')
+      )
+        continue;
       const html = readFileSync(file, 'utf8');
       expect(html, `${file} missing <title>`).toMatch(/<title>/);
       expect(html, `${file} missing description`).toMatch(/name="description"/);
