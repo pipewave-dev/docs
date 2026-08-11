@@ -1,4 +1,12 @@
 import { SITE } from './site';
+import { canonicalUrl } from './metadata';
+
+// Bare `SITE.url` has no trailing slash (`https://pipewave.dev`), but the
+// home page's emitted path and canonical tag are `https://pipewave.dev/`
+// (trailingSlash: true). Route root-identifying JSON-LD fields through
+// canonicalUrl('/') so they agree with the home page's own canonical link
+// rather than diverging by a trailing slash.
+const SITE_ROOT_URL = canonicalUrl('/');
 
 export function softwareApplicationLd() {
   return {
@@ -9,7 +17,7 @@ export function softwareApplicationLd() {
     applicationCategory: 'DeveloperApplication',
     operatingSystem: 'Cross-platform',
     offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
-    url: SITE.url,
+    url: SITE_ROOT_URL,
   };
 }
 
@@ -20,7 +28,7 @@ export function techArticleLd(args: { title: string; description: string; url: s
     headline: args.title,
     description: args.description,
     url: args.url,
-    isPartOf: { '@type': 'WebSite', name: SITE.name, url: SITE.url },
+    isPartOf: { '@type': 'WebSite', name: SITE.name, url: SITE_ROOT_URL },
   };
 }
 

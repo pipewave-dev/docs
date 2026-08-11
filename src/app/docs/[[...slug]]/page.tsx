@@ -2,20 +2,16 @@ import { notFound } from 'next/navigation';
 import { DocsPage, DocsBody, DocsTitle, DocsDescription } from 'fumadocs-ui/page';
 import type { Metadata } from 'next';
 import { source } from '@/lib/source';
-import { buildMetadata } from '@/lib/metadata';
+import { buildMetadata, canonicalUrl } from '@/lib/metadata';
 import { techArticleLd, breadcrumbLd } from '@/lib/structured-data';
-import { SITE } from '@/lib/site';
 
-// The site is configured with `trailingSlash: true`, so every emitted HTML
-// path ends in `/` (e.g. `/docs/index.html` is served as `/docs/`). Next's
-// Metadata API resolves `alternates.canonical` through that config
-// automatically, but raw JSON-LD strings are not passed through Next's
-// metadata resolver, so trailing slashes must be added here to keep
-// canonical URLs from diverging from emitted paths.
-function canonicalUrl(path: string): string {
-  const url = new URL(path, SITE.url);
-  if (!url.pathname.endsWith('/')) url.pathname += '/';
-  return url.toString();
+// JSON.stringify does not escape `<`, so a title/description containing a
+// literal `</script>` could prematurely close this script tag when embedded
+// via dangerouslySetInnerHTML. Not currently reachable (frontmatter is
+// hand-authored, not user input), but escaping `<` as its unicode sequence
+// is a standard, zero-cost hardening for inline JSON-LD.
+function serializeLd(data: unknown): string {
+  return JSON.stringify(data).replace(/</g, '\\u003c');
 }
 
 export default async function Page(props: { params: Promise<{ slug?: string[] }> }) {
@@ -30,7 +26,7 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
-          __html: JSON.stringify([
+          __html: serializeLd([
             techArticleLd({
               title: page.data.title,
               description: page.data.description,

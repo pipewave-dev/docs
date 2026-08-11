@@ -52,14 +52,18 @@ describe('static export', () => {
     // treat some URL as its authoritative copy, a contradictory signal.
     // Excluding all three forms is the SEO-correct outcome, not a test
     // convenience.
+    //
+    // The paths are anchored to the OUT root specifically (not matched by
+    // suffix) so a future legitimate content page such as
+    // content/docs/errors/404.mdx — which would emit
+    // out/docs/errors/404/index.html — is NOT swept up by this exclusion.
+    const notFoundArtifacts = new Set([
+      join(OUT, '404.html'),
+      join(OUT, '404', 'index.html'),
+      join(OUT, '_not-found', 'index.html'),
+    ]);
     for (const file of htmlFiles()) {
-      if (
-        file.includes('/api/') ||
-        file.endsWith('404.html') ||
-        file.endsWith('404/index.html') ||
-        file.endsWith('_not-found/index.html')
-      )
-        continue;
+      if (file.includes('/api/') || notFoundArtifacts.has(file)) continue;
       const html = readFileSync(file, 'utf8');
       expect(html, `${file} missing <title>`).toMatch(/<title>/);
       expect(html, `${file} missing description`).toMatch(/name="description"/);
