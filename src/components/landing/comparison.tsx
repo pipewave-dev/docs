@@ -15,19 +15,27 @@ export default function Comparison() {
         <table className="w-full min-w-[40rem] border-collapse text-sm">
           <thead>
             <tr className="border-b border-fd-border text-left">
-              {['', 'Pipewave', 'Socket.IO', 'Centrifugo', 'Pusher'].map((h) => (
-                <th key={h} className="p-3 font-semibold">{h}</th>
+              {['', 'Pipewave', 'Socket.IO', 'Centrifugo', 'Pusher'].map((h, i) => (
+                <th key={h || 'feature'} scope="col" className="p-3 font-semibold">
+                  {i === 0 ? <span className="sr-only">Feature</span> : h}
+                </th>
               ))}
             </tr>
           </thead>
           <tbody>
             {ROWS.map((row) => (
               <tr key={row[0]} className="border-b border-fd-border">
-                {row.map((cell, i) => (
-                  <td key={i} className={i === 0 ? 'p-3 font-medium' : 'p-3 text-fd-muted-foreground'}>
-                    {cell}
-                  </td>
-                ))}
+                {row.map((cell, i) =>
+                  i === 0 ? (
+                    <th key={i} scope="row" className="p-3 text-left font-medium">
+                      {cell}
+                    </th>
+                  ) : (
+                    <td key={i} className="p-3 text-fd-muted-foreground">
+                      {cell}
+                    </td>
+                  ),
+                )}
               </tr>
             ))}
           </tbody>

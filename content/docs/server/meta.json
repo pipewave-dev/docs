@@ -1,4 +1,4 @@
 {
-  "title": "Server (Container Mode)",
+  "title": "Server mode",
   "pages": ["overview", "webhook", "pubsub", "rest-admin-api", "configuration", "deployment"]
 }

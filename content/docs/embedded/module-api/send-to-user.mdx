@@ -12,7 +12,7 @@ can be buffered for delivery once it resumes.
 aErr := h.i.Services().SendToUser(ctx, userID, msgType, payload)
 ```
 
-## How it works
+Here's how it works:
 
 1. Pipewave looks up the user's session records.
 2. If a session is currently held by the local container, it is delivered directly.
@@ -21,8 +21,6 @@ aErr := h.i.Services().SendToUser(ctx, userID, msgType, payload)
 5. All eligible devices and tabs of that user receive the message.
 
 > Buffered delivery is bounded by TTL and scoped to reconnect recovery. It is not an offline durable queue.
-
-## Example
 
 ```go
 import "github.com/vmihailenco/msgpack/v5"

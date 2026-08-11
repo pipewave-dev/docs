@@ -17,7 +17,7 @@ High-concurrency systems often suffer from memory bloat due to allocating large 
 - **kqueue / epoll / netpoll** — instead of dedicating a blocking goroutine per connection, Pipewave parks inactive connections in the OS kernel scheduler
 - read/write buffers are only provisioned when a socket fires an active event
 
-This optimization profile is primarily about long-lived **WebSocket** transports. **Long Polling** follows a different cost model: it relies on pending-message buffering and request/response batching per Pipewave instance, so it still consumes queue or buffer resources while waiting to deliver messages.
+This optimization profile is primarily about long-lived **WebSocket** transports. **Long polling** follows a different cost model: it relies on pending-message buffering and request/response batching per Pipewave instance, so it still consumes queue or buffer resources while waiting to deliver messages.
 
 ## Multiplexed Binary Framing
 
@@ -87,7 +87,7 @@ This transport-level liveness check is separate from any application-level heart
 
 ## Long Polling Batch Optimization
 
-When environments prevent WebSocket upgrades (strict VPNs, old infrastructure), Pipewave transitions to Long Polling.
+When environments prevent WebSocket upgrades (strict VPNs, old infrastructure), Pipewave transitions to long polling.
 
 To prevent "one HTTP request per message" overhead:
 

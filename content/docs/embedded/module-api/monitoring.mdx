@@ -1,28 +1,28 @@
 ---
 title: "Monitoring"
-description: The Monitoring interface exposes both instance-local connection stats and deployment-wide totals, plus internal worker pool state, through separate methods with different scopes.
+description: The Monitoring interface exposes both instance-local session stats and deployment-wide totals, plus internal worker pool state, through separate methods with different scopes.
 ---
 
-`pw.Monitoring()` returns an interface for observing connection and system state.
+`pw.Monitoring()` returns an interface for observing session and system state.
 Scope varies by method: `InsideActiveConnection` reports counts for the current
-instance only, `TotalActiveConnection` aggregates authenticated connections across
+instance only, `TotalActiveConnection` aggregates authenticated sessions across
 every instance, and `WorkerPoolStats` reports the local worker pool's queue length,
 capacity, and cumulative dropped jobs.
 
 ## InsideActiveConnection
 
-Get connection stats for **the current instance only** (not other instances behind the load balancer):
+Get session stats for **the current instance only** (not other instances behind the load balancer):
 
 ```go
 summary, aErr := h.i.Monitoring().InsideActiveConnection(ctx)
-// summary.AnonymosConnection — number of unauthenticated connections
-// summary.UserConnection     — number of authenticated connections
+// summary.AnonymosConnection — number of unauthenticated sessions
+// summary.UserConnection     — number of authenticated sessions
 // summary.TotalUser          — number of distinct authenticated users
 ```
 
 ## TotalActiveConnection
 
-Get the **total number of authenticated connections** across **all instances**:
+Get the **total number of authenticated sessions** across **all instances**:
 
 ```go
 total, aErr := h.i.Monitoring().TotalActiveConnection(ctx)

@@ -40,7 +40,7 @@ server := &http.Server{Addr: ":8080", Handler: pw.Mux()}
 
 > With `AUTO_MIGRATION: true` **and** an explicit `RunMigration()` call, migration is attempted twice. That is harmless — the second call is a no-op — but the first attempt is the one that can fail your boot.
 
-## Behaviour
+## Behavior
 
 - **Idempotent.** Progress is tracked in a `schema_version` table. When the recorded version already equals the binary's latest migration, the call commits a no-op and returns `nil`.
 - **Safe from multiple replicas.** The whole operation runs in one transaction and takes a row lock (`SELECT ... FOR UPDATE`) on the version row, so concurrent containers serialize: one migrates, the others observe the new version and no-op. You do not need an external lock or an init container.

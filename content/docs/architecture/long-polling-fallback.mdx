@@ -27,12 +27,12 @@ The first time a transport connects successfully, Pipewave records it in `sessio
 
 | Transport state | Retry budget exhausted → |
 |---|---|
-| Not locked (WebSocket never succeeded in this tab) | falls back to Long Polling |
+| Not locked (WebSocket never succeeded in this tab) | falls back to long polling |
 | Locked (WebSocket previously connected) | **suspends** — `onMaxRetry` fires and `isSuspended` becomes `true` |
 
 The reasoning: if WebSocket has already worked in this session, a later failure is more likely a transient network problem than a blocked transport, so downgrading permanently would be wrong. Call `resetRetryCount()` to try again.
 
-A locked `lp` transport is also restored on the next page load in the same tab, so a client that fell back stays on Long Polling instead of re-probing WebSocket every reload.
+A locked `lp` transport is also restored on the next page load in the same tab, so a client that fell back stays on long polling instead of re-probing WebSocket every reload.
 
 ### Forcing Long Polling for testing
 
@@ -40,7 +40,7 @@ A locked `lp` transport is also restored on the next page load in the same tab, 
 localStorage.setItem('FORCE_LONG_POLLING', 'true')
 ```
 
-With this set, Pipewave skips WebSocket entirely and starts on Long Polling. Useful for exercising the fallback path locally.
+With this set, Pipewave skips WebSocket entirely and starts on long polling. Useful for exercising the fallback path locally.
 
 ## Automatic Batching
 
@@ -52,7 +52,7 @@ To prevent "one HTTP request per message" overhead, the backend batches pending 
 
 ## Status and Transport UI
 
-Use `transport` to show when Long Polling is active, and `isSuspended` when all retry attempts are exhausted and no active transport is available:
+Use `transport` to show when long polling is active, and `isSuspended` when all retry attempts are exhausted and no active transport is available:
 
 ```tsx
 function ConnectionBanner() {
@@ -63,7 +63,7 @@ function ConnectionBanner() {
     }
 
     if (transport === 'lp') {
-        return <div>WebSocket unavailable. Running on Long Polling.</div>
+        return <div>WebSocket unavailable. Running on long polling.</div>
     }
 
     return null
