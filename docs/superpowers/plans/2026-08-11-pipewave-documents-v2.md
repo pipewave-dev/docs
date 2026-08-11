@@ -598,9 +598,14 @@ describe('static export', () => {
   });
 
   it('emits a search index covering every page', () => {
-    const found = walk(join(OUT, 'api'), '.html').concat(walk(join(OUT, 'api'), '.json'));
-    expect(found.length, 'no search index emitted').toBeGreaterThan(0);
-    const raw = readFileSync(found[0], 'utf8');
+    // Verified in Task 4: the static search route exports as a bare extensionless
+    // file at out/api/search — not a directory with index.html, and not .json.
+    const indexPath = join(OUT, 'api', 'search');
+    expect(
+      existsSync(indexPath) && statSync(indexPath).isFile(),
+      `no search index at ${indexPath}`,
+    ).toBe(true);
+    const raw = readFileSync(indexPath, 'utf8');
     for (const mdx of mdxFiles()) {
       const slug = mdx.replace(`${CONTENT}/`, '').replace(/\.mdx$/, '').replace(/\/index$/, '');
       if (slug === 'index') continue;
