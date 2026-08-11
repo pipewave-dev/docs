@@ -185,7 +185,7 @@ export default { plugins: { '@tailwindcss/postcss': {} } };
 import './globals.css';
 import type { ReactNode } from 'react';
 import type { Metadata } from 'next';
-import { RootProvider } from 'fumadocs-ui/provider';
+import { RootProvider } from 'fumadocs-ui/provider/next';
 import { SITE } from '@/lib/site';
 
 export const metadata: Metadata = {
