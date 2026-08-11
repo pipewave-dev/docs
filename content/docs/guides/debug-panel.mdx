@@ -1,0 +1,168 @@
+---
+title: "Using the debug panel"
+description: PipewaveDebugger is a visual panel rendered inside your app during development for inspecting connection status, active transport, and live message traffic.
+---
+
+The debug panel gives you a live view of what a Pipewave connection is doing without
+adding your own logging: current status, which transport is active, and messages as
+they are sent and received.
+
+This guide walks through mounting the debugger in a React app, reading its panels, and
+using it to diagnose connection and message-handling issues during development.
+
+`PipewaveDebugger` is the visual debugging surface shipped with `@pipewave/react`. A
+Flutter equivalent, `PipewaveDebuggerOverlay` from the `pipewave_debugger` package, is
+covered on the [Flutter SDK](/docs/sdk/flutter/) page. There is no Vue equivalent —
+see [What Vue does not have](/docs/sdk/vue/#what-vue-does-not-have).
+
+## Mounting it
+
+`PipewaveDebugger` must be rendered inside `PipewaveProvider`.
+
+```tsx
+import { PipewaveProvider, PipewaveModuleConfig, PipewaveDebugger } from '@pipewave/react'
+
+const config = new PipewaveModuleConfig({
+    backendEndpoint: 'localhost:8080/pipewave',
+    getAccessToken: async () => yourToken,
+})
+
+function App() {
+    return (
+        <PipewaveProvider config={config}>
+            <YourAppContent />
+            {import.meta.env.DEV && <PipewaveDebugger />}
+        </PipewaveProvider>
+    )
+}
+```
+
+## Layout modes
+
+```tsx
+<PipewaveDebugger layoutMode="overlay" />
+<PipewaveDebugger layoutMode="docked" />
+```
+
+| Mode | Behavior |
+|---|---|
+| `overlay` | Renders above the page using a portal to `document.body` |
+| `docked` | Renders inside the normal React tree so it can participate in page layout |
+
+Use `overlay` for quick local debugging and `docked` when embedding the debugger in
+an admin shell or split-pane tool.
+
+## Props
+
+```tsx
+<PipewaveDebugger
+    layoutMode="overlay"
+    panelSide="right"
+    defaultEnabled={false}
+    maxLogs={100}
+    buttonLabel="PW Debug"
+    buttonPosition={{ bottom: 24, right: 24 }}
+/>
+```
+
+| Prop | Type | Default | Description |
+|---|---|---|---|
+| `layoutMode` | `'overlay'` or `'docked'` | `'overlay'` | Choose portal overlay or layout-aware docked mode |
+| `defaultEnabled` | `boolean` | `true` | Start collecting logs on mount |
+| `maxLogs` | `number` | `200` | Maximum log entries kept in memory |
+| `buttonLabel` | `string` | a bug emoji plus "PW" | Floating toggle label |
+| `buttonPosition` | `ButtonPosition` | bottom-left corner | Floating toggle placement |
+| `panelSide` | `'left'` or `'right'` | `'left'` | Overlay panel side |
+| `customDecoders` | an array of decoder definitions | — | Additional payload decoders — see below |
+| `defaultDecoderId` | `string` | — | Id of the decoder preselected when the panel opens |
+
+## Debug-only transport controls
+
+The debugger exposes development-only controls to simulate an unexpected disconnect,
+and to force a reconnect after that simulated disconnect. These controls
+intentionally bypass the normal subscription-count behavior used by the transport
+layer, so treat them as testing tools rather than production APIs.
+
+## Event inspection
+
+The debugger can inspect sent and received frames, transport changes, reconnect
+attempts, and status transitions. Four decoders are built in:
+
+| Id | Name |
+|---|---|
+| `utf8` | utf-8 text |
+| `msgpack` | msgpack |
+| `hex` | hex |
+| `base64` | base64 |
+
+## Custom decoders
+
+Built-in decoders cover generic formats. If your payloads use protobuf, a bespoke
+binary header, or an encrypted envelope, register your own — the supporting types are
+exported from `@pipewave/react`.
+
+```tsx
+import type { DecoderDef, DecoderContext, DecoderOutput } from '@pipewave/react'
+```
+
+```tsx
+export type DecoderDef = {
+    id: string
+    name: string
+    builtin?: boolean
+    fn: (data: Uint8Array, context?: DecoderContext) => DecoderOutput
+}
+
+export interface DecoderContext {
+    msgId?: string
+    msgType?: string | number
+    returnToId?: string
+    size?: number
+    hasError?: boolean
+}
+
+export type DecoderOutput =
+    | string | number | boolean | null
+    | Record<string, unknown>
+    | unknown[]
+```
+
+Return a string for a flat rendering, or an object/array to get a structured view.
+Handle your own failures — a decoder that throws will surface as a broken entry
+rather than a readable message:
+
+```tsx
+import { PipewaveDebugger, type DecoderDef } from '@pipewave/react'
+import { MyPayload } from './generated/my_payload_pb'
+
+const protobufDecoder: DecoderDef = {
+    id: 'my-protobuf',
+    name: 'MyPayload (protobuf)',
+    fn: (data, context) => {
+        // Only this message type is protobuf; let other frames fall through readably
+        if (context?.msgType !== 'MY_PAYLOAD') {
+            return `[not MyPayload] ${data.byteLength} bytes`
+        }
+        try {
+            return MyPayload.deserializeBinary(data).toObject()
+        } catch (e) {
+            return `[protobuf error] ${e}`
+        }
+    },
+}
+
+<PipewaveDebugger
+    customDecoders={[protobufDecoder]}
+    defaultDecoderId="my-protobuf"
+/>
+```
+
+`defaultDecoderId` accepts a built-in id too — `defaultDecoderId="hex"` is a good
+default when you are debugging framing rather than payloads. Custom decoders are
+listed alongside the built-ins, and the active choice is remembered across reloads.
+
+## Browser-only note
+
+Overlay mode renders through `document.body`, so the debugger is intended for
+browser-side development tooling. Avoid rendering it in server-side-rendering-only
+environments.

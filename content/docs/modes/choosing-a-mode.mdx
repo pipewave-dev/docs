@@ -1,0 +1,13 @@
+---
+title: Choosing between embedded and server mode
+description: Embedded mode runs Pipewave inside your Go process for the lowest latency; server mode runs it standalone so applications in any language can integrate over webhooks or the admin API.
+---
+
+Choose embedded mode if your application is written in Go and you want no network
+hop between your business logic and the connection layer. Choose server mode if your
+application is written in another language, or if you want to scale the messaging
+layer independently of your application servers.
+
+Both modes expose the same end-client surface — WebSocket, long-polling fallback, and
+token issuance — so switching modes later does not change how browsers or mobile
+clients connect.

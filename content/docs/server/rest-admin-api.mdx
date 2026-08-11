@@ -1,0 +1,67 @@
+---
+title: "REST admin API"
+description: The REST admin API exposed on pipewave-server's admin listener is the server-mode equivalent of the exported Go services in embedded mode, covering sends, presence, and monitoring.
+---
+
+Your backend drives `pipewave-server` through its admin API — the same capabilities
+as the embedded mode's `Services()` and `Monitoring()` interfaces, exposed as HTTP
+endpoints instead of Go method calls.
+
+This page documents authentication, request and error conventions, and the full list
+of endpoints for sending messages, managing sessions, and checking presence.
+
+## Conventions
+
+- **Auth:** `Authorization: Bearer <api-key>` (exact scheme required); keys come from
+  `SERVER.API_KEYS`.
+- **Payloads:** message `payload` fields are base64 in JSON (opaque bytes to
+  pipewave).
+- **Strict decoding:** request bodies reject unknown JSON fields with `400`.
+- **Errors:** `{"error":{"code":"<code>","message":"..."}}` with the matching HTTP
+  status. Auth failure is `401` with code `LogicErrMissingAuthHeader`.
+  - **One exception:** `GET /api/v1/webhook/public-key` returns a flat
+    `{"error":"<string>"}` on 404. A client error parser written against the nested
+    shape will break on it.
+
+## Endpoints
+
+| Method | Route | Body / result |
+| --- | --- | --- |
+| POST | `/api/v1/messages/session` | `{user_id, instance_id, msg_type, payload, ack_timeout_ms?}` → `{"sent":true}`; with `ack_timeout_ms` waits for client ack → `{"acked":bool}` |
+| POST | `/api/v1/messages/user` | `{user_id, msg_type, payload, ack_timeout_ms?}` — all sessions of the user |
+| POST | `/api/v1/messages/users` | `{user_ids[], msg_type, payload}` — one publish, many users → always `{"sent":true}` |
+| POST | `/api/v1/messages/broadcast` | `{target:"all"` or `"authenticated"` or `"anonymous", msg_type, payload, instance_ids?[]}` (anonymous with no `instance_ids` means all anonymous) → always `{"sent":true}` |
+| DELETE | `/api/v1/sessions/{user_id}/{instance_id}` | force-disconnect one session → `200 {"disconnected":true}` |
+| DELETE | `/api/v1/sessions/{user_id}` | force-disconnect all sessions of a user → `200 {"disconnected":true}` |
+| GET | `/api/v1/sessions/{user_id}` | `{"sessions":[{instance_id, holder_id, connection_type, status, connected_at}]}` |
+| GET | `/api/v1/presence/{user_id}` | `{"online":bool}` |
+| POST | `/api/v1/presence/batch` | `{user_ids[]}` → `{"results":{id:bool}}` |
+| POST | `/api/v1/maintenance/cleanup` | `{"ok":true}` |
+| GET | `/api/v1/monitoring/connections` | `{"inside":{anonymous_connections,user_connections,total_users},"total":n}` |
+| GET | `/api/v1/monitoring/worker-pool` | `{"length","capacity","dropped"}` |
+| GET | `/api/v1/webhook/public-key` | `{"alg":"Ed25519","public_key_in_base64"}`; 404 `{"error":"webhook signature is disabled"}` when `SIGNATURE.MODE: disabled` |
+| GET | `/healthz` (no auth) | `200 {"healthy":true}` / `503`. Also reflects callback backend health, not just core — see [Deployment](/docs/server/deployment/) |
+
+### Send response shapes
+
+The two fields are optional pointers, so a response carries one or the other, never
+both:
+
+| Request | Response |
+|---|---|
+| without `ack_timeout_ms` | `{"sent":true}` — no `acked` field |
+| with `ack_timeout_ms` | `{"acked":bool}` — no `sent` field |
+
+`ack_timeout_ms` is only accepted by `/messages/session` and `/messages/user`. Because
+bodies are decoded with strict unknown-field rejection, sending it to
+`/messages/users` or `/messages/broadcast` returns 400, not a silently ignored field.
+
+## Example
+
+```bash
+# send to every session of a user, waiting up to 3s for an ack
+curl -X POST http://localhost:8081/api/v1/messages/user \
+  -H "Authorization: Bearer change-me" \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"UserA","msg_type":"CHAT_MESSAGE","payload":"aGVsbG8=","ack_timeout_ms":3000}'
+```

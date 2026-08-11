@@ -1,0 +1,12 @@
+---
+title: Server mode
+description: Server mode runs Pipewave as a standalone container that any backend language can integrate with over signed HTTP webhooks and a REST admin API, instead of importing a Go library.
+---
+
+In server mode, `pipewave-server` runs as its own container. Instead of implementing
+Go hooks, your backend receives signed HTTP webhooks for events like authentication and
+incoming messages, and drives Pipewave by calling its REST admin API to send messages,
+disconnect sessions, and check presence.
+
+This mode is the right fit when your backend is not written in Go, or when you want to
+scale the real-time messaging layer independently of your application servers.

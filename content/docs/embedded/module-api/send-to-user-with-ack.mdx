@@ -1,0 +1,25 @@
+---
+title: "SendToUserWithAck"
+description: SendToUserWithAck sends a message to all of a user's sessions and resolves as acknowledged as soon as any single session confirms receipt.
+---
+
+`SendToUserWithAck` sends to every active session of a user and waits for
+acknowledgment, returning as soon as any one of the user's sessions responds. Use it
+when a user may have multiple tabs or devices open but confirmation from just one is
+sufficient.
+
+```go
+acked, aErr := h.i.Services().SendToUserWithAck(ctx, "user-123", "payment_update", payload, 5*time.Second)
+```
+
+Returns `acked = true` as soon as any session responds. Useful when the user may have multiple tabs/devices but you only need confirmation from one.
+
+> `SendToUserWithAck` is still considered experimental.
+
+`@pipewave/react` and `@pipewave/core` handle the underlying acknowledgment handshake automatically — you only need to reach for the wire-level details if you are writing a client SDK by hand, in which case consult the [wire protocol reference](/docs/reference/wire-protocol/) directly rather than this page. That page documents the current ACK framing (control frame `0xCB`, carried through the `id` / `responseToId` / `ackId` fields).
+
+## Behavior
+
+- ACK completion can resolve across containers.
+- If one of the user's sessions is reconnecting, Pipewave may buffer the message for later delivery.
+- During `transferring` shutdown handoff, callers can still observe `acked = false` even when the message has been preserved for the reconnecting session.

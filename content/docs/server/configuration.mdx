@@ -1,0 +1,113 @@
+---
+title: "Server configuration reference"
+description: pipewave-server reads the same core configuration sections as embedded mode plus a container-only SERVER section covering the admin listener and API keys.
+---
+
+`pipewave-server` shares its core configuration format with embedded mode — database,
+pubsub, and worker pool settings all use the same keys — and adds one section specific
+to running as a standalone container.
+
+This page documents that container-only `SERVER` configuration section, including the
+admin listener address and API key setup, plus how to layer multiple config files.
+
+## Loading and overrides
+
+Pass one or more YAML files with a comma-separated `-config` flag; later files
+override earlier ones:
+
+```bash
+go run ./cmd/pipewave-server -config base.yaml,production.yaml
+```
+
+`APP_`-prefixed environment-variable overrides are currently non-functional (a known
+`koanf` library bug). Use additional `-config` override files instead.
+
+Two required values outside `SERVER:` you must set:
+
+- `INFO.ENV` — e.g. `development`, `staging`, or `production` (boot panics if blank).
+- `ANONYMOUS_INSTANCE.SECRET` — HMAC secret for server-issued anonymous instance IDs;
+  must be stable and shared across all replicas.
+
+## The `SERVER` section
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `CLIENT_ADDR` | `:8080` | public client listener |
+| `ADMIN_ADDR` | `:8081` | private admin listener |
+| `API_KEYS` | — (required) | static admin API keys; several allowed for rotation |
+| `REPOSITORY` | `postgres` | `postgres` or `dynamodb` |
+| `AUTH.MODE` | — (required) | `webhook` or `jwt` (see [Webhooks](/docs/server/webhook/)) |
+| `AUTH.JWT.JWKS_URL` / `AUTH.JWT.PUBLIC_KEY_PEM_FILE` | — | key source for `jwt` mode (exactly one required) |
+| `AUTH.JWT.USER_ID_CLAIM` | `sub` | claim mapped to `user_id` |
+| `AUTH.JWT.METADATA_CLAIMS` | `[]` | string claims copied into connection metadata |
+| `CALLBACKS.BASE_URL` | — (required) | single URL that receives all callbacks |
+| `CALLBACKS.SIGNATURE.SIGNING_KEY_FILE` | `webhook_ed25519.key` | Ed25519 seed (base64); generated with `0600` perms on first boot if absent |
+| `CALLBACKS.SIGNATURE.MODE` | `enabled` | `enabled` or `disabled` (disable only behind mTLS / internal networks) |
+| `CALLBACKS.HANDLE_MESSAGE.MODE` | `sync` | `sync`, `forward`, or `disabled` |
+| `CALLBACKS.HANDLE_MESSAGE.TIMEOUT` | `5s` | sync `handle_message` deadline |
+| `CALLBACKS.SYNC_TIMEOUT` | `3s` | `inspect_token` / `on_new_connection` deadline |
+| `CALLBACKS.ASYNC_RETRY_MAX` | `6` | delivery attempts per async event |
+| `CALLBACKS.ASYNC_BACKOFF` | `["1s","5s","30s","2m","10m"]` | async retry schedule; the last value repeats for further attempts |
+| `CALLBACKS.SYNC_RETRY.MAX` | `1` | sync attempts. `1` means a single try, no retry |
+| `CALLBACKS.SYNC_RETRY.BACKOFF` | `100ms` | delay between sync retries |
+| `CALLBACKS.BREAKER.THRESHOLD` | `5` | consecutive transport/5xx failures before the breaker opens |
+| `CALLBACKS.BREAKER.COOLDOWN` | `10s` | how long the breaker stays open |
+| `CALLBACKS.PING.ENABLED` | `false` | enable periodic backend health pings |
+| `CALLBACKS.PING.PATH` | `/pipewave/ping` | appended to `BASE_URL` — see the caveat below |
+| `CALLBACKS.PING.INTERVAL` | `30s` | ping frequency |
+| `CALLBACKS.PING.TIMEOUT` | `3s` | per-ping deadline |
+| `CALLBACKS.PING.FAIL_THRESHOLD` | `3` | consecutive ping failures before the backend is marked unhealthy |
+| `CALLBACKS.UNHEALTHY_ACTION` | `log-only` | `log-only` or `shutdown` |
+| `CALLBACKS.BREAKER_OPEN_SHUTDOWN` | `0s` (disabled) | mark unhealthy if the breaker stays open this long |
+
+### Two caveats on `PING`
+
+- **The defaults apply only when `PING.ENABLED: true`.** The whole defaulting block
+  sits inside that condition, so with ping disabled these fields stay at their zero
+  values rather than the values above.
+- **`PING.BOOT_CHECK` is not a config knob.** It exists in the struct, but the loader
+  forces it to `true` whenever ping is enabled. You cannot turn it off — enabling ping
+  always means the boot check runs, and a failing boot check is fatal.
+
+### `SIGNATURE.MODE: disabled` consequences
+
+Turning signing off does more than omit a header:
+
+- No key file is generated or read. `SIGNING_KEY_FILE` is ignored entirely and the
+  signer is left unset.
+- The `X-Pipewave-Signature` header is not sent at all.
+- `GET /api/v1/webhook/public-key` returns 404 with
+  `{"error": "webhook signature is disabled"}`.
+
+Your receiver therefore has no way to authenticate callbacks. Only do this when the
+transport itself is trusted — mTLS or a private network.
+
+## Example
+
+```yaml
+INFO:
+  ENV: "development"
+
+ANONYMOUS_INSTANCE:
+  SECRET: "dev-anonymous-instance-secret-change-me"
+
+AUTO_MIGRATION: true
+
+SERVER:
+  CLIENT_ADDR: ":8080"
+  ADMIN_ADDR: ":8081"
+  API_KEYS: ["change-me"]
+  REPOSITORY: "postgres"
+  AUTH:
+    MODE: "webhook"
+  CALLBACKS:
+    BASE_URL: "http://localhost:9000/pipewave/callback"
+    SIGNATURE:
+      MODE: "enabled"
+      SIGNING_KEY_FILE: "webhook_ed25519.key"
+    HANDLE_MESSAGE:
+      MODE: "sync"
+      TIMEOUT: "5s"
+    SYNC_TIMEOUT: "3s"
+    ASYNC_RETRY_MAX: 6
+```

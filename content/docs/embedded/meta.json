@@ -1,0 +1,11 @@
+{
+  "title": "Embedded (Go API)",
+  "pages": [
+    "setup",
+    "inspect-token",
+    "handle-message",
+    "lifecycle-hooks",
+    "configuration",
+    "module-api"
+  ]
+}

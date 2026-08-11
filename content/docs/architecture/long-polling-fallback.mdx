@@ -1,0 +1,88 @@
+---
+title: Long-polling fallback
+description: When a WebSocket connection cannot be established, Pipewave automatically falls back to long-polling with request batching, without requiring any change to application message handlers.
+---
+
+Some networks and proxies block or interfere with WebSocket upgrades. When the client
+SDK exhausts its WebSocket retry budget, it transparently switches to long-polling,
+and your `HandleMessage` and message-handler code on both ends continues to work
+unchanged.
+
+This page covers how the fallback is triggered, how pending messages are batched per
+request, and how to inspect which transport a session is currently using.
+
+> npm: [@pipewave/react](https://www.npmjs.com/package/@pipewave/react) · Source: [github.com/pipewave-dev/node-client](https://github.com/pipewave-dev/node-client)
+
+## How It Works
+
+1. The frontend attempts a WebSocket connection.
+2. If the connection fails, it retries with exponential backoff.
+3. When the retry budget is exhausted, what happens next depends on whether the transport is **locked** — see below.
+4. Your `usePipewaveMessage`, `usePipewaveSend`, and other handlers continue to work.
+5. Use `usePipewaveConnectionInfo()` to inspect the active `transport`.
+
+### Transport locking
+
+The first time a transport connects successfully, Pipewave records it in `sessionStorage['PIPEWAVE_TRANSPORT']` and **locks** it. This changes the exhaustion behaviour:
+
+| Transport state | Retry budget exhausted → |
+|---|---|
+| Not locked (WebSocket never succeeded in this tab) | falls back to long polling |
+| Locked (WebSocket previously connected) | **suspends** — `onMaxRetry` fires and `isSuspended` becomes `true` |
+
+The reasoning: if WebSocket has already worked in this session, a later failure is more likely a transient network problem than a blocked transport, so downgrading permanently would be wrong. Call `resetRetryCount()` to try again.
+
+A locked `lp` transport is also restored on the next page load in the same tab, so a client that fell back stays on long polling instead of re-probing WebSocket every reload.
+
+### Forcing Long Polling for testing
+
+```js
+localStorage.setItem('FORCE_LONG_POLLING', 'true')
+```
+
+With this set, Pipewave skips WebSocket entirely and starts on long polling. Useful for exercising the fallback path locally.
+
+## Automatic Batching
+
+To prevent "one HTTP request per message" overhead, the backend batches pending messages:
+
+- if a user has multiple pending messages when the long-poll request arrives, they are batched into a single response
+- the response is a binary frame container: `[<msg1>, <msg2>, <msg3>]`
+- the frontend unpacks the array and dispatches events sequentially
+
+## Status and Transport UI
+
+Use `transport` to show when long polling is active, and `isSuspended` when all retry attempts are exhausted and no active transport is available:
+
+```tsx
+function ConnectionBanner() {
+    const { transport, isSuspended, resetRetryCount } = usePipewaveConnectionInfo()
+
+    if (isSuspended) {
+        return <button onClick={resetRetryCount}>Retry connection</button>
+    }
+
+    if (transport === 'lp') {
+        return <div>WebSocket unavailable. Running on long polling.</div>
+    }
+
+    return null
+}
+```
+
+## Session Model
+
+Long polling participates in the same session model as WebSocket:
+
+- reconnect recovery is aligned across transports
+- buffered messages can still be drained in reconnect-oriented flows
+- the transport a session is using is visible from the backend via [GetUserSessions](/docs/embedded/module-api/get-user-sessions/) — there is no frontend API for inspecting other sessions
+
+## When Does Fallback Happen?
+
+Common scenarios where WebSocket connections may be blocked:
+
+- corporate firewalls or VPNs that block the `Upgrade` header
+- proxy servers that do not support WebSocket passthrough
+- older network infrastructure
+- restrictive Content Security Policies

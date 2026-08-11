@@ -1,0 +1,32 @@
+---
+title: "Shutdown"
+description: Shutdown gracefully stops a Pipewave instance by transitioning authenticated sessions to a transferring state so another container can claim them before closing transports.
+---
+
+`Shutdown` performs a graceful stop rather than closing every connection immediately.
+Authenticated sessions are marked as transferring and their ownership is cleared so
+another container can claim the reconnect, and transports close only after that state
+is persisted.
+
+```go
+pw.Shutdown()
+```
+
+Shutdown is not just "close everything immediately". Pipewave:
+
+- marks the instance as shutting down
+- transitions authenticated sessions to `transferring`
+- clears `holder_id` so another container can claim the reconnect
+- closes transports only after transfer-ready session state is stored
+
+This gives reconnecting clients a much safer handoff path during rolling deploys or pod termination.
+
+Call this during your application's graceful shutdown sequence, typically in response to OS signals:
+
+```go
+signalChan := make(chan os.Signal, 1)
+signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
+<-signalChan
+
+pw.Shutdown()
+```

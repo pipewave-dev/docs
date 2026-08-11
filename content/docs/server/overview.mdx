@@ -1,0 +1,85 @@
+---
+title: "Server mode overview"
+description: pipewave-server packages the real-time core as a standalone container that any backend language can drive over a REST admin API and signed HTTP callbacks.
+---
+
+`pipewave-server` runs Pipewave as its own container rather than as an imported Go
+library. Your backend calls a REST admin API to send messages, disconnect sessions,
+and check presence, and receives signed HTTP callbacks in place of injected Go hooks.
+
+The end-client surface is unchanged from embedded mode: browsers and mobile clients
+still connect over the same WebSocket, long-polling, and token endpoints either way.
+
+Instead of importing pipewave as a Go library, your backend talks to it over HTTP in
+both directions — which makes pipewave usable from any language (Node, Python, PHP,
+Java, …).
+
+- **You → pipewave:** a REST admin API (`/api/v1/...`) replaces direct Go calls (send
+  message, disconnect, presence, monitoring).
+- **Pipewave → you:** signed HTTP callbacks (webhooks) replace the injected Go hooks
+  (token inspection, message handling, connection lifecycle).
+
+## Embedded mode vs container mode
+
+|                    | Embedded (Go package)                                              | Container (`pipewave-server`)                           |
+| ------------------ | ------------------------------------------------------------------ | ------------------------------------------------------- |
+| Integration        | `pipewave.New(...)`, mount `pw.Mux()`, implement hooks in Go        | run the container, implement one HTTP callback endpoint |
+| Server → app calls | Go hooks (`InspectToken`, `HandleMessage`, …)                       | signed webhook POSTs to `CALLBACKS.BASE_URL`            |
+| App → server calls | `pw.Services().SendToUser(...)` etc.                                | `POST /api/v1/messages/user` etc. (Bearer API key)      |
+| Language           | Go only                                                             | any                                                     |
+
+Both modes run the same core. The container is strictly a wrapper around the public
+surface a normal Go embedder would use.
+
+## Architecture: two listeners
+
+The container exposes two ports so operators can network-isolate them:
+
+- **Client port** (`SERVER.CLIENT_ADDR`, default `:8080`) — public. Mounts the core mux
+  unchanged: `POST /issue-tmp-token`, `/gw` (WebSocket), `POST /lp`, `POST /lp-send`.
+- **Admin port** (`SERVER.ADMIN_ADDR`, default `:8081`) — private. The API-key-authenticated
+  REST admin API plus unauthenticated `GET /healthz`.
+
+```
+ WS clients ──► :8080 (client listener) ─┐
+                                         ├─►  pipewave core  ──► Valkey + Postgres/DynamoDB
+ your backend ─► :8081 (admin listener) ─┘         │
+       ▲                                           │ signed webhooks
+       └───────────────────────────────────────────┘
+```
+
+## When to use which
+
+- **Embedded** — your backend is Go and you want the lowest latency (in-process hooks,
+  no HTTP round-trip per event).
+- **Container** — your backend is not Go, or you want to operate pipewave as an
+  independent, separately deployed service.
+
+## Hook-by-hook equivalence
+
+Everything you write in Go in embedded mode has a container-mode counterpart:
+
+| Embedded (Go, in-process) | Container (webhook / REST) |
+|---|---|
+| `InspectToken` func | `inspect_token` callback |
+| `HandleMessage` switch | `handle_message` callback |
+| `OnNewRegister` / `OnCloseRegister` | `on_new_connection_established` / `on_close_connection` callbacks |
+| `OnNewConnection` (rejecting) | `on_new_connection` callback — non-2xx rejects |
+| `OnReadError` / `OnWriteError` | `on_read_error` / `on_write_error` callbacks |
+| `pw.Services().SendToUser(...)` | `POST /api/v1/messages/user` |
+| `pw.Services().SendToSession(...)` | `POST /api/v1/messages/session` |
+| `pw.Services().GetUserSessions(...)` | `GET /api/v1/sessions/{user_id}` |
+| `pw.Services().CheckOnline(...)` | `GET /api/v1/presence/{user_id}` |
+| a goroutine broadcasting on a timer | a timer in your backend calling the admin API |
+
+The client-facing surface is identical in both modes — the same `/gw` and
+`/issue-tmp-token` endpoints, the same frontend code. See the
+[echo tutorial](/docs/guides/tutorial-echo/) for both modes side by side.
+
+## Next
+
+- [Configuration](/docs/server/configuration/) — the `SERVER` config section
+- [Webhooks](/docs/server/webhook/) — pipewave → your backend
+- [Pubsub](/docs/server/pubsub/) — the async callback transport alternative to webhooks
+- [REST admin API](/docs/server/rest-admin-api/) — your backend → pipewave
+- [Deployment](/docs/server/deployment/) — containerizing and operating it

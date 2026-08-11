@@ -1,0 +1,20 @@
+---
+title: "SendToSession"
+description: SendToSession delivers a message to one specific session of a user, identified by instance ID, for targeting a single tab or device instead of all of a user's sessions.
+---
+
+`SendToSession` targets a single session of a user by its `instanceID`, rather than all
+of that user's active sessions. Use it when a message is relevant to one particular
+tab or device — for example, confirming an action that was only initiated there.
+
+```go
+aErr := h.i.Services().SendToSession(ctx, userID, instanceID, msgType, payload)
+```
+
+Use this when you need to target a specific tab or device rather than all connections of a user.
+
+Pipewave routes this more intentionally:
+
+- direct send if the target is local
+- targeted cross-container routing if another holder owns it
+- reconnect-window buffering for authenticated sessions that are temporarily disconnected

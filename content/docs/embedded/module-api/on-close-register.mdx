@@ -1,0 +1,27 @@
+---
+title: "OnCloseRegister"
+description: OnCloseRegister registers callbacks invoked when a WebSocket connection closes, supporting both one-shot per-connection registration and a persistent listener for all closes.
+---
+
+`OnCloseRegister` lets you observe connections closing, either by registering for one
+specific connection — automatically removed after it fires once — or by registering a
+persistent callback that runs for every connection close.
+
+```go
+onClose := h.i.Services().OnCloseRegister()
+
+// Register for a specific connection/session
+onClose.Register(auth, func(auth pwTypes.WebsocketAuth) {
+    // Called when this specific connection closes
+    // Automatically removed after firing once
+})
+
+// Register for ALL connections closing
+onClose.RegisterAll(func(auth pwTypes.WebsocketAuth) {
+    // Called every time any connection closes
+})
+```
+
+> `Register` fires once and is automatically removed. `RegisterAll` is a persistent global handler.
+
+> **Live example:** [`go-embedded-example/02-hooks-demo`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo) is the runnable demo covering this API.

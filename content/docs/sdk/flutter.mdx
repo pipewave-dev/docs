@@ -1,0 +1,160 @@
+---
+title: "Flutter: pipewave_core and pipewave_debugger"
+description: "The Flutter SDK ships pipewave_core for connection and messaging, plus pipewave_debugger for visual inspection during development; there is no separate widgets or hooks package."
+---
+
+Pipewave's Flutter support consists of two packages: `pipewave_core`, providing
+connection management and message send/receive, and `pipewave_debugger`, a visual
+debugging tool for inspecting connection state during development.
+
+Unlike the web SDKs, there is no separate hooks-style state-management package on top
+of `pipewave_core` — `pipewave_core` itself ships one widget, `PipewaveProvider`, for
+wiring a client into the widget tree; beyond that, applications integrate directly
+against the client API.
+
+## `pipewave_core`
+
+`pipewave_core` — "Pipewave SDK core - WebSocket real-time messaging client for
+Flutter" — is the only package needed to connect, send, and receive.
+
+### `PipewaveConfig`
+
+```dart
+PipewaveConfig({
+  required String backendEndpoint,
+  required Future<String> Function() getAccessToken,
+  String? instanceId,
+  bool enableLongPollingFallback = true,
+  bool insecure = false,
+  RetryConfig retry = const RetryConfig(),
+  Duration heartbeatInterval = const Duration(seconds: 30),
+  Duration disconnectGracePeriod = const Duration(seconds: 3),
+  Map<String, String> additionalHeaders = const {},
+})
+```
+
+`instanceId` defaults to an auto-generated 8-character lowercase alphanumeric string
+when omitted. `httpBaseUrl` and `wsBaseUrl` are derived getters that switch between
+`http`/`https` and `ws`/`wss` based on `insecure`.
+
+`RetryConfig` takes `maxRetry` (default `3`), `initialDelay` (default 1 second), and
+`maxDelay` (default 5 seconds).
+
+### `PipewaveClient`
+
+`PipewaveClient` implements the abstract `PipewaveClientBase`:
+
+```dart
+abstract class PipewaveClientBase {
+  ConnectionStatus get currentStatus;
+  bool get isConnected;
+  Stream<ConnectionStatus> get statusStream;
+  Stream<TransportType> get transportStream;
+  Stream<PipewaveMessage> get allMessages;
+  Stream<PipewaveMessage> messages(String msgType);
+  Stream<PipewaveMessage> errors(String msgType);
+  Future<void> connect();
+  Future<void> disconnect();
+  Future<void> reconnect();
+  void resetRetryCount();
+  void send({required String msgType, required Uint8List data});
+  Future<AckResult> sendWaitAck({
+    required String msgType,
+    required Uint8List data,
+    Duration timeout,
+  });
+  void dispose();
+}
+```
+
+Construct it with a config and an optional event handler:
+
+```dart
+final client = PipewaveClient(
+  PipewaveConfig(
+    backendEndpoint: 'api.example.com/pipewave',
+    getAccessToken: () async => await storage.read(key: 'token') ?? '',
+  ),
+);
+```
+
+`connect()`/`disconnect()` are reference-counted, the same as the web SDKs:
+`disconnect()` only actually closes the transport once the reference count reaches
+zero, after `disconnectGracePeriod` (default 3 seconds). `messages(msgType)` and
+`errors(msgType)` filter the broadcast `allMessages` stream by `msgType`.
+
+`ConnectionStatus` is an enum: `notReady`, `ready`, `reconnecting`, `suspended`,
+`error`. `TransportType` is an enum: `ws`, `lp`.
+
+`PipewaveMessage` carries `id`, `msgType`, `data` (`Uint8List`), an optional
+`returnToId`, and `receivedAt`. `AckResult` carries `ackOk` (bool) and an optional
+`data`.
+
+### Errors
+
+`pipewave_core` defines a sealed `PipewaveError` base class with four concrete
+subtypes: `PipewaveConnectionError` (carries an optional `statusCode`),
+`PipewaveTimeoutError` (carries the `timeout` that elapsed), `PipewaveAuthError`, and
+`PipewaveProtocolError`. All carry a `message` and a `timestamp`.
+
+### `PipewaveProvider`
+
+The one widget `pipewave_core` ships: an `InheritedWidget`-backed provider that
+connects the client on mount and disconnects it on dispose.
+
+```dart
+PipewaveProvider(
+  client: client,
+  child: MyApp(),
+)
+```
+
+Retrieve the client from any descendant with `PipewaveProvider.of(context)`. Calling
+it outside a `PipewaveProvider` ancestor throws a `FlutterError`.
+
+### `MockPipewaveClient`
+
+`pipewave_core` also exports `MockPipewaveClient`, a `PipewaveClientBase`
+implementation for tests: it records every `send`/`sendWaitAck` call in a
+`sentMessages` list and exposes `emitMessage`, `emitError`, `emitStatus`, and
+`emitTransport` methods to simulate server activity without a real connection.
+
+## `pipewave_debugger`
+
+`pipewave_debugger` — "Pipewave SDK debug overlay widget" — is a visual debugging
+overlay for development builds. It depends on `pipewave_core` and observes a
+`PipewaveClientBase` you already constructed; it does not create or manage a
+connection itself.
+
+### `PipewaveDebuggerOverlay`
+
+```dart
+PipewaveDebuggerOverlay(
+  client: client,
+  badgeLabel: 'PW',
+  badgePosition: BadgePosition.bottomRight,
+  panelSide: PanelSide.right,
+  maxLogs: 200,
+  defaultEnabled: true,
+  child: MyApp(),
+)
+```
+
+Wrap your app's root widget with it. It renders `child` plus a tappable debug badge
+that opens a debug panel. Internally it attaches a `DebugLogCollector` to the given
+client's `allMessages` and `statusStream`, capping the retained log at `maxLogs`
+entries (oldest dropped first).
+
+### `DebugLogCollector`
+
+The overlay's underlying log collector is also exported directly, for building a
+custom debug UI: `attachToClient(client)` subscribes to a client's message and status
+streams; `logs` / `logsStream` expose the current and live-updating log; `logSent(...)`
+lets you record outbound sends (the overlay does not automatically capture sends,
+only received messages and status changes); `clear()` empties the log; `detach()` and
+`dispose()` tear down subscriptions.
+
+## Related
+
+- [Debug panel guide](/docs/guides/debug-panel/) — the same overlay concept on the web SDKs
+- [Wire protocol reference](/docs/reference/wire-protocol/)

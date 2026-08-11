@@ -1,0 +1,14 @@
+---
+title: "DisconnectUser"
+description: DisconnectUser force-disconnects every session belonging to a user across all tabs and devices, typically used for bans, forced re-authentication, or hijacking response.
+---
+
+`DisconnectUser` closes every active session of a user at once, across every tab,
+device, and container. Use it to enforce a ban, force re-authentication after a
+credential change, or respond to a suspected session hijack.
+
+```go
+aErr := h.i.Services().DisconnectUser(ctx, "user-123")
+```
+
+Use for banning users, forced re-authentication, or session hijacking response.

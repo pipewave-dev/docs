@@ -1,0 +1,23 @@
+---
+title: "SendToSessionWithAck"
+description: SendToSessionWithAck sends a message to a specific session and blocks until the client acknowledges it or a timeout elapses, useful for confirming delivery of critical updates.
+---
+
+`SendToSessionWithAck` sends to one specific session and waits for the client to
+acknowledge receipt within a timeout you supply, returning whether the acknowledgment
+arrived in time. Use it when you need delivery confirmation rather than a fire-and-forget send.
+
+```go
+acked, aErr := h.i.Services().SendToSessionWithAck(ctx, "user-123", "instance-abc", "payment_update", payload, 5*time.Second)
+if !acked {
+    // Client did not acknowledge within 5 seconds
+}
+```
+
+The server attaches a server-generated ACK id to the outgoing message, and the client must reply with an ACK control frame carrying that id. `@pipewave/react` and `@pipewave/core` handle this handshake automatically; if you are writing a client SDK by hand, consult the [wire protocol reference](/docs/reference/wire-protocol/) for the exact frame shape (control frame `0xCB`, carried through the `id` / `responseToId` / `ackId` fields) rather than assuming the message-type/field layout from an older client.
+
+## Behavior
+
+- ACK resolution works across containers. The waiting caller does not have to be on the same container as the client session.
+- If the target authenticated session is in `temp_disconnected`, the message may be buffered and delivered after reconnect.
+- If the session is in `transferring` during graceful shutdown, the message may be preserved for later delivery but still return `acked = false` before the reconnect finishes.

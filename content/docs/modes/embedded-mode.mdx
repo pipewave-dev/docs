@@ -1,0 +1,12 @@
+---
+title: Embedded mode
+description: Embedded mode runs Pipewave as a Go library inside your own backend process, so authentication and message handling are direct in-process function calls with no network hop.
+---
+
+In embedded mode, your Go application imports `github.com/pipewave-dev/go-pkg` and
+mounts Pipewave's HTTP handler directly onto its own `http.ServeMux`. There is no
+separate Pipewave process to deploy, and no network call between your business logic
+and the connection layer.
+
+This mode is the right fit when your backend is already written in Go and you want the
+lowest possible latency between a message arriving and your code handling it.

@@ -1,0 +1,132 @@
+---
+title: "Error code reference"
+description: Reference for the error codes returned by Pipewave's Go API, admin REST API, and webhook error envelope, with the condition that triggers each one.
+---
+
+Pipewave surfaces errors consistently across embedded mode's Go return values, the
+server-mode REST admin API's JSON error envelope, and webhook delivery failures. This
+page lists each error code, the condition that produces it, and the matching HTTP
+status where applicable.
+
+Use it as a lookup when handling an error response rather than as an introductory
+guide to error handling.
+
+## REST admin API error envelope
+
+Every non-2xx response from the REST admin API (except the one exception below) is:
+
+```json
+{ "error": { "code": "<code>", "message": "..." } }
+```
+
+`code` is the string form of an `aerror.ErrorCode` constant (see below); `message` is
+a human-readable description. The HTTP status matches the code's declared range.
+
+The one exception: `GET /api/v1/webhook/public-key` returns a flat
+`{"error":"<string>"}` on 404, not the nested shape above — a client error parser
+written against the nested shape will break on it.
+
+Auth failure on the admin API specifically returns `401` with code
+`LogicErrMissingAuthHeader`. A `400` for a malformed request body carries code
+`ErrInvalidInput`.
+
+## `aerror.ErrorCode` ranges
+
+Pipewave's Go source (`shared/aerror`) defines a single `ErrorCode` integer type whose
+numeric ranges determine the HTTP status `HttpCode()` maps it to. Every check in
+`HttpCode()` uses strict `>`/`<` comparisons against a `start*`/`end*` pair, so a code
+must sit *strictly between* those two sentinels to match a range — landing exactly on
+a `start*`/`end*` boundary value does not count as being in the range (those sentinel
+constants are never assigned to a real error, so this only matters for reasoning about
+the boundaries themselves, not for any usable code):
+
+| Range | HTTP status | Purpose |
+|---|---|---|
+| `ErrOrigin` (`1`) | `505` (see note below) | generic origin/passthrough error |
+| `11`–`30` (strictly between `start400=10` and `end400=31`) | `400 Bad Request` | invalid input and field validation errors |
+| `2001`–`2018` (strictly between `start401=2000` and `end401=2019`) | `401 Unauthorized` | authentication and session errors |
+| `4001`–`4008` (strictly between `start403=4000` and `end403=4009`) | `403 Forbidden` | authorization and rate-limit errors |
+| `3001`–`3002` (strictly between `start404=3000` and `end404=3003`) | `404 Not Found` | missing records |
+| `8001`–`8002` (strictly between `start500NoTrace=8000` and `end500NoTrace=8003`) | `500 Internal Server Error` | internal errors deliberately not traced/logged with a stack trace |
+| `6001`–`6021` (strictly between `start500=6000` and `end500=6022`) | `500 Internal Server Error` | unexpected/infrastructure errors |
+
+The order above matches the order `HttpCode()` actually checks the ranges in — the
+`500NoTrace` range is checked *before* the general `500` range, though this has no
+practical effect since the two ranges do not overlap.
+
+### `ErrOrigin` is a documented bug, not a 400
+
+The doc comment on `ErrOrigin` claims "Origin error (Use origin message, 400)," but
+the code does not do that. `ErrOrigin` is declared in its own `const` block as
+`iota + 1`, so its value is `1` — a full 9 below where the 400 range actually starts
+(`start400 = 10`, and the range requires `e > start400`, i.e. `e >= 11`). Because `1`
+is below every range's lower bound, `ErrOrigin` fails all six range checks in
+`HttpCode()` and falls through to the function's final line:
+
+```go
+return http.StatusHTTPVersionNotSupported // unreachable
+```
+
+That comment is itself wrong: this line is not unreachable — passing `ErrOrigin` to
+`HttpCode()` reaches it and returns **505 HTTP Version Not Supported**, not 400. If
+your code relies on `ErrOrigin.HttpCode()` for a 400 response, it will not get one;
+treat this as a known discrepancy between the doc comment and the implementation
+rather than working around it silently.
+
+### Selected codes by range
+
+**400 (validation):** `ErrInvalidInput`, `ErrManyValidation`, `ErrValidateRequired`,
+`ErrValidateLen`, `ErrValidateMin`, `ErrValidateMax`, `ErrValidateEq`,
+`ErrValidateNe`, `ErrValidateLt`, `ErrValidateLte`, `ErrValidateGt`,
+`ErrValidateGte`, `ErrValidateOneOf`, `ErrValidateIndividualNumber`,
+`ErrValidateImageBase64`, `ErrValidatePassword`, `ErrValidateUsername`,
+`ErrValidateEmail`, `ErrValidatePhone`, `ErrValidateUUID`.
+
+**401 (authentication):** `SessionExceededMaxAge`, `LogicErrSessionExpired`,
+`LogicErrUserNeedVerified`, `InvitationTokenInvalid`, `ConfirmationTokenInvalid`,
+`ResetPasswordTokenInvalid`, `RefreshTokenInvalid`, `LogicErrMissingAuthHeader`
+(returned for a missing/invalid admin API key), `LogicErrAccessTokenVerifyFail`,
+`LogicErrSessionHasBeenRevoked`, `LogicErrWrongPassword`,
+`LogicErrAlreadyExistedPassword`, `LogicErrEmailOrPasswordIncorrect`,
+`ErrAccessTokenFormat`, `ErrConfirmationTokenFormat`, `ErrInvitationTokenFormat`,
+`ErrSignupConfirmTokenInvalid`, `ErrEmailUserAlreadyExists`.
+
+**403 (authorization):** `LogicErrRefreshTokenIsExpired`,
+`LogicErrSessionHasBeenRevokedOrExpired`, `LogicErrSessionIsNotExisted`,
+`LogicErrInvalidRefreshToken`, `LogicErrInvalidToken`,
+`LogicRefreshTokenMustUseOnlyOnce`, `RateLimitExceeded`, `InvalidInputSchema`.
+
+**404 (not found):** `RecordNotFound`, `ErrDdbDuplicatedItem`.
+
+**500 (unexpected/infrastructure):** `ErrUnmarshal`, `ErrMarshal`,
+`ErrUnexpectedInput`, `ErrUnexpectedConfig`, `ErrUnexpectedTemplate`,
+`ErrUnexpectedSES`, `ErrUnexpectedRedis`, `ErrUnexpectedDatabase`,
+`ErrUnexpectedDynamoDB`, `ErrUnexpectedBussiness`, `ErrUnexpectedNetwork`,
+`ErrUnexpectedSyscall`, `ErrUnexpectedCodeLogic`,
+`ErrUnexpectedShouldUnreachable`, `ErrUnexpectedWithMsg`,
+`LogicErrDuplicateRecord`, `LogicErrOauth2ClientSecretNotMatch`,
+`LogicErrOauth2PkceCodeVerifierNotMatch`, `ErrUnexpectedPubsub`,
+`ErrServerIsShuttingDown`, `ErrServerAtCapacity`.
+
+**500, not traced:** `ErrPermissionDenied`, `ActionNotAllowed`.
+
+## Webhook delivery errors
+
+These are Go-level errors from the callback delivery path (`server/webhook`), not
+`aerror.ErrorCode` values — they describe why a callback call to your backend failed,
+not why your backend rejected a request:
+
+| Error | Meaning |
+|---|---|
+| `ErrCircuitOpen` | The circuit breaker is currently open; the call was not attempted against your backend at all. |
+| `CallError{Status, Body}` | Your backend answered with a non-2xx status. A `4xx` here is a deliberate rejection (never retried); a `5xx` counts as an infrastructure failure and may be retried per the sync/async retry rules described in [Webhooks](/docs/server/webhook/). |
+
+## Deliberate webhook rejections
+
+When your `inspect_token` or `on_new_connection` webhook handler wants to reject a
+connection, respond `4xx` with `{"error":"your message"}` — that message string is
+surfaced to the end client verbatim. Any other failure mode (timeout, 5xx, transport
+error, open breaker) is sanitized before reaching the client: the client sees only a
+generic message such as `authentication failed`, `connection rejected`, or
+`upstream error`, while full detail goes to the server log. See
+[Webhooks](/docs/server/webhook/) for the complete failure-semantics table.

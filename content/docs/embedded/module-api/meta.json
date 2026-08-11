@@ -1,0 +1,25 @@
+{
+  "title": "Module API",
+  "pages": [
+    "send-to-all",
+    "send-to-authenticated",
+    "send-to-user",
+    "send-to-session",
+    "send-to-users",
+    "send-to-anonymous",
+    "send-to-session-with-ack",
+    "send-to-user-with-ack",
+    "clean-up",
+    "check-online",
+    "check-online-multiple",
+    "get-user-sessions",
+    "disconnect-session",
+    "disconnect-user",
+    "on-new-register",
+    "on-close-register",
+    "monitoring",
+    "is-healthy",
+    "shutdown",
+    "run-migration"
+  ]
+}

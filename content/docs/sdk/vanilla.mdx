@@ -1,0 +1,120 @@
+---
+title: "@pipewave/vanilla"
+description: "@pipewave/vanilla is a thin adapter that re-exports the framework-neutral client API from @pipewave/core for projects with no framework or an unsupported one."
+---
+
+`@pipewave/vanilla` adds nothing on top of `@pipewave/core` beyond re-exporting its
+API under a package name that makes intent clear for non-framework projects. It has no
+peer dependencies and requires no framework.
+
+Choose it when your project has no framework at all, or uses a framework without a
+dedicated Pipewave adapter.
+
+## Installation
+
+```bash
+npm install @pipewave/vanilla @msgpack/msgpack
+```
+
+No peer dependencies — no framework required.
+
+## What it exports
+
+Five values: `createPipewave`, `createPipewaveClient`, `createPipewaveRuntime`,
+`PipewaveModuleConfig`, `toPipewaveModuleConfig`.
+
+Seven types: `PipewaveAckResult`, `PipewaveClient`, `PipewaveConfigInput`,
+`PipewaveModuleConfigProps`, `PipewaveRuntime`, `PipewaveSendArgs`, `RetryConfig`.
+
+That is the whole package. Importing from `@pipewave/vanilla` and from
+`@pipewave/core` gives you identical objects — the vanilla package exists so that "I
+am not using a framework" has an obvious install target rather than making you reach
+for something named `core`.
+
+The full method reference lives on the [Core client](/docs/sdk/core/) page. Everything
+documented there applies unchanged here.
+
+## Complete example
+
+No framework, no build-step assumptions:
+
+```ts
+import { createPipewave } from '@pipewave/vanilla'
+import { encode, decode } from '@msgpack/msgpack'
+
+interface ChatMsg {
+    from_user_id: string
+    content: string
+}
+
+const pw = createPipewave({
+    backendEndpoint: 'api.example.com/pipewave',
+    getAccessToken: async () => localStorage.getItem('token') ?? '',
+})
+
+const list = document.querySelector('#messages')!
+const badge = document.querySelector('#status')!
+
+// 1. Subscribe before connecting, so nothing is missed
+const offMessage = pw.onMessage('CHAT_INCOMING_MSG', async (data) => {
+    const msg = decode(data) as ChatMsg
+    const li = document.createElement('li')
+    li.textContent = `${msg.from_user_id}: ${msg.content}`
+    list.appendChild(li)
+})
+
+const offStatus = pw.onStatusChange(async (status) => {
+    badge.textContent = status
+})
+
+const offMaxRetry = pw.onMaxRetry(async (resetRetryCount) => {
+    const btn = document.createElement('button')
+    btn.textContent = 'Reconnect'
+    btn.onclick = () => { resetRetryCount(); btn.remove() }
+    document.body.appendChild(btn)
+})
+
+// 2. Connect explicitly — nothing happens until you do
+pw.connect()
+
+// 3. Send
+document.querySelector('#form')!.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    const input = document.querySelector<HTMLInputElement>('#input')!
+    await pw.send({
+        id: crypto.randomUUID(),
+        msgType: 'CHAT_SEND_MSG',
+        data: encode({ to_user_id: 'user_123', content: input.value }),
+    })
+    input.value = ''
+})
+
+// 4. Tear down when the page or view goes away
+window.addEventListener('beforeunload', () => {
+    offMessage()
+    offStatus()
+    offMaxRetry()
+    pw.disconnect()
+})
+```
+
+## Two things the adapters do for you
+
+Coming from the React or Vue docs, these are the differences that matter:
+
+1. **Nothing connects automatically.** `createPipewave` builds the client;
+   `connect()` opens the connection. The React provider and Vue plugin do this on
+   mount.
+2. **Nothing unsubscribes automatically.** Every `on*` method returns an unsubscribe
+   function you are responsible for calling. The framework adapters tie this to
+   component teardown.
+
+Connections are still reference-counted, so paired `connect()`/`disconnect()` calls
+from different parts of your app compose correctly, with a 3-second grace period
+before the socket actually closes.
+
+## Related
+
+- [Core client](/docs/sdk/core/) — the full method reference
+- [React SDK](/docs/sdk/react/)
+- [Wire protocol reference](/docs/reference/wire-protocol/)

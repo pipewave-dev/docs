@@ -1,0 +1,105 @@
+---
+title: "Lifecycle and error hooks"
+description: Four optional hooks — OnNewConnection, OnCloseConnection, OnReadError, and OnWriteError — let your application observe connections opening and closing and transport-level failures.
+---
+
+`types.Fns` exposes four optional hooks — `OnNewConnection`, `OnCloseConnection`,
+`OnReadError`, and `OnWriteError` — that let you observe connection lifecycle events
+and transport errors without interfering with message handling; all four are `nil`-safe
+to omit.
+
+```go
+pw.SetFns(&pwTypes.Fns{
+    InspectToken:      inspectToken,
+    HandleMessage:     &myHandler{i: pw},
+    OnNewConnection:   &connGuard{},
+    OnCloseConnection: &connGuard{},
+    OnReadError:       pwTypes.OnReadErrorFn(logReadError),
+    OnWriteError:      pwTypes.OnWriteErrorFn(logWriteError),
+})
+```
+
+All four are optional — leave them `nil` if you do not need them.
+
+> **These are not the same as [OnNewRegister](/docs/embedded/module-api/on-new-register/) / [OnCloseRegister](/docs/embedded/module-api/on-close-register/).** The hooks here are passed once to `SetFns` at wiring time. The register API is a *runtime registry*: it adds and removes callbacks by key while the server is running, which is what you want for callbacks whose lifetime is shorter than the process. Under the hood `OnNewConnection` is registered into that same registry under the key `FnsProvided`, so the two mechanisms compose rather than compete — hooks from both run for every new connection.
+
+## `OnNewConnection`
+
+Fires after a connection is authenticated and registered, before it starts serving traffic.
+
+```go
+type OnNewConnectionT interface {
+    OnNewConnection(ctx context.Context, auth types.WebsocketAuth) error
+}
+```
+
+**Returning a non-nil error rejects the connection.** Pipewave closes the socket and responds `500 Internal Server Error` with your error text as the body — so do not put anything sensitive in the message. The same path applies to long-polling connections.
+
+Use it for admission control that needs more than token validity: per-user connection caps, subscription tier checks, maintenance-mode gating.
+
+```go
+type connGuard struct{ svc *myService }
+
+func (g *connGuard) OnNewConnection(ctx context.Context, auth pwTypes.WebsocketAuth) error {
+    if g.svc.IsBanned(ctx, auth.UserID) {
+        return fmt.Errorf("account suspended")
+    }
+    return nil
+}
+```
+
+> Rejecting here happens *after* [InspectToken](/docs/embedded/inspect-token/) has already accepted the token. If the decision only depends on the token, reject in `InspectToken` instead — it is cheaper and never allocates a connection.
+
+## `OnCloseConnection`
+
+Fires when a connection closes, for any reason — clean disconnect, transport failure, or server-side teardown.
+
+```go
+type OnCloseConnectionT interface {
+    OnCloseConnection(ctx context.Context, auth types.WebsocketAuth)
+}
+```
+
+No return value: the connection is already gone and cannot be salvaged.
+
+Because a session can close and reopen during a brief network blip, treat this as "a connection ended", not "the user went offline". For presence, consult [CheckOnline](/docs/embedded/module-api/check-online/) rather than counting close events.
+
+## `OnReadError` and `OnWriteError`
+
+Transport-level diagnostics. These fire on framing and socket errors, not on application errors from your handler.
+
+```go
+type OnReadErrorT interface {
+    OnReadError(ctx context.Context, auth types.WebsocketAuth, err error)
+}
+type OnWriteErrorT interface {
+    OnWriteError(ctx context.Context, auth types.WebsocketAuth, err error)
+}
+```
+
+Both are observation-only. They are the right place to attach metrics or structured logs when you are chasing "messages sometimes do not arrive" reports.
+
+### Plain functions instead of interfaces
+
+These two have adapter types, so you do not need to declare a struct:
+
+```go
+pw.SetFns(&pwTypes.Fns{
+    OnReadError: pwTypes.OnReadErrorFn(func(ctx context.Context, auth pwTypes.WebsocketAuth, err error) {
+        slog.WarnContext(ctx, "ws read error",
+            slog.String("user_id", auth.UserID),
+            slog.Any("error", err))
+    }),
+    OnWriteError: pwTypes.OnWriteErrorFn(func(ctx context.Context, auth pwTypes.WebsocketAuth, err error) {
+        metrics.WriteErrors.Inc()
+    }),
+})
+```
+
+`OnNewConnection` and `OnCloseConnection` have no such adapter — implement the interface for those.
+
+## Related
+
+- [InspectToken](/docs/embedded/inspect-token/) — authenticate the connection
+- [HandleMessage](/docs/embedded/handle-message/) — handle application messages
+- [OnNewRegister](/docs/embedded/module-api/on-new-register/) / [OnCloseRegister](/docs/embedded/module-api/on-close-register/) — the runtime registry equivalent

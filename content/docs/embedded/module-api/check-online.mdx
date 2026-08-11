@@ -1,0 +1,15 @@
+---
+title: "CheckOnline"
+description: CheckOnline reports whether a specific user currently has any active sessions, for presence indicators or gating a send.
+---
+
+`CheckOnline` looks up whether a single user has at least one active session right
+now. Use it for presence indicators in a UI, or to decide whether a message should be
+sent immediately or queued for later delivery.
+
+```go
+isOnline, aErr := h.i.Services().CheckOnline(ctx, "user_123")
+if !isOnline {
+    // User is not connected
+}
+```

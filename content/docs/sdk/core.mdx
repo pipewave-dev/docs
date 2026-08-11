@@ -1,0 +1,171 @@
+---
+title: "@pipewave/core"
+description: "@pipewave/core is the framework-agnostic client runtime, transport, and schema layer underneath every other JavaScript SDK package, useful directly when building a custom framework adapter."
+---
+
+`@pipewave/core` is the framework-neutral client that powers the React hooks, the Vue
+composables, and the `@pipewave/vanilla` re-export. It provides connection management,
+transport selection, and message encoding without any framework dependency.
+
+Use it directly when you are writing your own framework adapter, or when your
+framework has no dedicated Pipewave package.
+
+## When to use it directly
+
+| Situation | Use |
+|---|---|
+| React app | [`@pipewave/react`](/docs/sdk/react/) — hooks handle lifecycle and re-render for you |
+| Vue app | [`@pipewave/vue`](/docs/sdk/vue/) |
+| No framework, or a framework with no adapter | `@pipewave/core` (or [`@pipewave/vanilla`](/docs/sdk/vanilla/), which re-exports it) |
+| Writing your own framework adapter | `@pipewave/core`, specifically `createPipewaveRuntime` |
+
+Using core inside React works, but you take on connection lifecycle and re-rendering
+yourself — the hooks exist precisely to remove that.
+
+## Creating a client
+
+```ts
+import { createPipewave } from '@pipewave/core'
+
+const pw = createPipewave({
+    backendEndpoint: 'api.example.com/pipewave',
+    getAccessToken: async () => localStorage.getItem('token') ?? '',
+})
+```
+
+The argument is a `PipewaveConfigInput` — a plain object as above, or a
+`PipewaveModuleConfig` instance.
+
+`createPipewaveClient` is an alias for `createPipewave`. They are the same function;
+prefer `createPipewave`.
+
+Unlike the React provider, nothing connects automatically — you call `connect()`
+yourself.
+
+## Complete example
+
+```ts
+import { createPipewave, WsStatus } from '@pipewave/core'
+import { encode, decode } from '@msgpack/msgpack'
+
+const pw = createPipewave({
+    backendEndpoint: 'api.example.com/pipewave',
+    getAccessToken: async () => localStorage.getItem('token') ?? '',
+})
+
+// Subscriptions return an unsubscribe function
+const offMessage = pw.onMessage('CHAT_INCOMING_MSG', async (data, id) => {
+    const payload = decode(data) as { from_user_id: string; content: string }
+    renderMessage(payload)
+})
+
+const offStatus = pw.onStatusChange(async (status) => {
+    updateBadge(status)
+})
+
+const offMaxRetry = pw.onMaxRetry(async (resetRetryCount) => {
+    showReconnectButton(resetRetryCount)
+})
+
+pw.connect()
+
+async function sendMessage(content: string) {
+    await pw.send({
+        id: crypto.randomUUID(),
+        msgType: 'CHAT_SEND_MSG',
+        data: encode({ to_user_id: 'user_123', content }),
+    })
+}
+
+// On teardown
+function destroy() {
+    offMessage()
+    offStatus()
+    offMaxRetry()
+    pw.disconnect()
+}
+```
+
+Every `on*` method returns its own unsubscribe function. Call them on teardown —
+unlike the hooks, nothing cleans up for you.
+
+## Method reference
+
+### Connection control
+
+| Method | Description |
+|---|---|
+| `connect()` | Open the connection. Reference-counted, so nested calls are safe |
+| `disconnect()` | Release one reference; closes after a 3-second grace period when the last one goes |
+| `reconnect()` | Force an immediate reconnect of the active transport |
+| `resetRetryCount()` | Clear the retry counter after the budget is exhausted, allowing attempts again |
+
+### State
+
+| Method | Returns | Description |
+|---|---|---|
+| `getStatus()` | `WsStatus` | Current status. A snapshot — subscribe with `onStatusChange` for updates |
+| `getTransport()` | `'ws'` or `'lp'` | Active transport |
+
+### Messaging
+
+| Method | Description |
+|---|---|
+| `send(args)` | Returns a `Promise<void>`. Takes `PipewaveSendArgs` |
+| `sendWaitAck(args, timeout?)` | Returns a `Promise<PipewaveAckResult>`. Timeout defaults to `5000` ms |
+
+### Subscriptions
+
+All return a function to unsubscribe.
+
+| Method | Callback receives |
+|---|---|
+| `onMessage(msgType, cb)` | `data: Uint8Array, id: string` — payload for one message type |
+| `onError(msgType, cb)` | `error: string, id: string` — error frames for one message type |
+| `onData(cb)` | `data: WebsocketMessage` — every decoded frame, before type dispatch |
+| `onOpen(cb)` | — |
+| `onClose(cb)` | — |
+| `onConnectionError(cb)` | `error: Event` |
+| `onStatusChange(cb)` | `status: string` |
+| `onReconnect(cb)` | `attempt: number` |
+| `onMaxRetry(cb)` | `resetRetryCount: () => void` — retry budget exhausted |
+| `onTransportChange(cb)` | `transport: 'ws'` or `'lp'` |
+| `onSend(cb)` | `msg: PipewaveSendArgs` — every outbound message |
+
+### Debug
+
+| Method | Description |
+|---|---|
+| `debugForceDisconnect()` | Simulate an unexpected disconnect |
+| `debugForceConnect()` | Force a connect after a simulated disconnect |
+
+These bypass the normal reference-counting the transport relies on. They exist for
+exercising reconnect paths in development — do not build production logic on them.
+
+## Building a framework adapter
+
+`createPipewaveRuntime` is the lower-level entry point. It returns the transport, the
+resolved config, and the event-handler utility, letting you map them onto your
+framework's reactivity primitives:
+
+```ts
+import { createPipewaveRuntime } from '@pipewave/core'
+
+const { api, config, handler } = createPipewaveRuntime(configInput, eventHandler)
+```
+
+| Field | Type | Purpose |
+|---|---|---|
+| `api` | `WebsocketApi` | The transport — connect, send, transport state |
+| `config` | `PipewaveModuleConfig` | The resolved config, always the class form |
+| `handler` | `WsEventHandlerUtils` | Subscription plumbing (`onMsgType` and friends) |
+
+This is exactly what `createPipewave` is built on, and what the React and Vue adapters
+use.
+
+## Related
+
+- [Vanilla adapter](/docs/sdk/vanilla/)
+- [React SDK](/docs/sdk/react/)
+- [Vue SDK](/docs/sdk/vue/)
+- [Wire protocol reference](/docs/reference/wire-protocol/)

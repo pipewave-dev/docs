@@ -1,0 +1,135 @@
+---
+title: "Webhooks: body schema and semantics"
+description: pipewave-server notifies your backend of events like authentication and incoming messages through signed HTTP callbacks posted to a single configured base URL.
+---
+
+In server mode, Pipewave calls your backend over HTTP instead of invoking in-process Go
+hooks. Every event posts to the same configured base URL, with the specific event type
+carried in the envelope so your receiver can dispatch on it.
+
+This page documents the callback envelope shape, the Ed25519 request-signing scheme
+used to verify each callback, and the payload for each event type.
+
+## Envelope and security
+
+Every callback posts the same envelope shape, switching on `meta.event_type`:
+
+```json
+{
+  "data": { "...": "event-specific" },
+  "meta": { "sent_at": 1737100000000, "id": "cb_...", "event_type": "..." }
+}
+```
+
+`meta.sent_at` is a Unix-millisecond timestamp and `meta.id` is the idempotency key
+(prefixed `cb_`); retries of an async event reuse the same `id`, so dedupe on it.
+
+- **`X-Pipewave-Signature` header** — base64 Ed25519 signature over the raw request
+  body. Fetch the public key once from `GET /api/v1/webhook/public-key` →
+  `{"alg":"Ed25519","public_key_in_base64":"..."}`, then verify every callback. The
+  header is present whenever signing is enabled (the default); with
+  [`SIGNATURE.MODE: disabled`](/docs/server/configuration/) it is not sent at all, and
+  the public-key endpoint returns 404.
+- **Replay protection** — reject envelopes whose `meta.sent_at` is too old (recommend
+  5 minutes).
+- **Idempotency** — `meta.id` is the idempotency key; retries of an async event reuse
+  the same id, so dedupe on it.
+
+## Class 1 — synchronous callbacks
+
+Pipewave blocks on your HTTP response.
+
+| `event_type` | `data` | expected 2xx response body |
+| --- | --- | --- |
+| `inspect_token` | `{"token","headers"}` — `token` is the raw `Authorization` header value (`Bearer` prefix included; strip it yourself) | `{"user_id","is_anonymous","metadata"}` |
+| `handle_message` (sync mode) | `{"auth":{"user_id","instance_id","metadata"},"input_type","data"(base64)}` | `{"output_type","data"(base64)}` — empty `output_type` means no reply frame |
+| `on_new_connection` | `{"auth"}` | any 2xx admits; non-2xx rejects |
+
+**Failure semantics:**
+
+- **Fail closed** — any failure of `inspect_token` / `on_new_connection` (timeout, 5xx,
+  transport error, open breaker) rejects the client. `handle_message` failures become
+  an error frame to the client.
+- **Deliberate rejection** — respond `4xx` with `{"error":"your message"}`; that
+  message is surfaced to the end client verbatim. Everything else is sanitized
+  (clients see only generic `authentication failed` / `connection rejected` /
+  `upstream error`); full detail goes to the server log.
+- A `200` `inspect_token` response with empty `user_id` and `is_anonymous: false` is
+  treated as a failure (fail closed).
+- **Circuit breaker** — after `BREAKER.THRESHOLD` consecutive transport/5xx failures
+  (default `5`) the breaker opens for `BREAKER.COOLDOWN` (default `10s`); while open,
+  sync callbacks fast-fail without reaching your backend. After the cooldown every
+  request is allowed through again, and the first success resets the failure count.
+  `4xx` responses count as backend-alive and reset the breaker.
+- **Bounded retry on sync callbacks** — a client is waiting, so retries are
+  deliberately conservative. By default `SYNC_RETRY.MAX` is `1` (a single attempt, no
+  retry). Raising it retries transport errors and 5xx only, spaced by
+  `SYNC_RETRY.BACKOFF`, reusing the same callback id so your receiver can deduplicate.
+  A `4xx` is treated as a deliberate rejection and never retried.
+
+### JWT mode (alternative to `inspect_token`)
+
+Set `AUTH.MODE: jwt` and pipewave verifies tokens locally (JWKS URL or static PEM;
+algorithms restricted to RS\*/ES\*/EdDSA; `exp` required) — no callback round-trip per
+connection, and `inspect_token` is never sent. JWT mode never produces anonymous
+connections.
+
+## `handle_message` modes
+
+|                 | `sync` (default)                          | `forward`                                      | `disabled`            |
+| --------------- | ------------------------------------------ | ----------------------------------------------- | --------------------- |
+| Delivery        | blocking POST, response = reply frame     | async `message_received` event (at-least-once)  | dropped               |
+| Client latency  | +1 HTTP round-trip                        | none added                                      | none                  |
+| Reply           | automatic (`output_type`/`data`)          | your backend pushes via REST when it wants      | none                  |
+| Guarantee       | per-connection order, exactly one attempt | retries may reorder; dedupe on `meta.id`        | —                     |
+| Fit             | RPC-style flows the client awaits         | telemetry, chat-style ingest                    | server-push-only apps |
+
+## Class 2 — asynchronous events
+
+Fire-and-forget, retried. Event types: `on_new_connection_established`,
+`on_close_connection`, `on_read_error`, `on_write_error` (`data`: `{"auth"}` or
+`{"auth","error"}`), and `message_received` (forward mode). Respond any 2xx to
+acknowledge.
+
+Delivery is at-least-once from an in-memory queue: backoff `1s, 5s, 30s, 2m, 10m` (the
+last value repeats) up to `ASYNC_RETRY_MAX` attempts, then the event is dropped with a
+warning log. Events are lost on container crash — by design — so treat presence truth
+as `CheckOnline` / `GetUserSessions` (see [REST admin API](/docs/server/rest-admin-api/)),
+not events.
+
+### Dispatcher bounds
+
+Two limits are fixed in code, not configurable, and both matter when sizing
+throughput:
+
+| Bound | Value | Behavior at the limit |
+|---|---|---|
+| Queue depth | `1024` events | `Emit` drops the event with a warning log rather than blocking |
+| Async POST timeout | `10s` | independent of `SYNC_TIMEOUT` |
+
+The queue is deliberately non-blocking because WebSocket hot paths call `Emit`. If your
+receiver is slower than your event rate, you lose events silently apart from the log
+line — watch for `async queue full` warnings.
+
+## Class 3 — the `ping` event
+
+`ping` is the ninth event type and behaves unlike the other eight.
+
+- It is not sent to `BASE_URL`. It POSTs to `BASE_URL` + `PING.PATH`, built by string
+  concatenation, not URL joining. With the defaults,
+  `http://host/pipewave/callback` + `/pipewave/ping` yields:
+
+  ```
+  http://host/pipewave/callback/pipewave/ping
+  ```
+
+  That is almost certainly not the route you intended. Set `PING.PATH` with the
+  concatenation in mind, or point `BASE_URL` at a prefix rather than a full route.
+
+- The envelope carries `data: {}` and is signed like any other callback.
+- Enabled by `CALLBACKS.PING.ENABLED`, which is `false` by default.
+
+If ping is enabled, your receiver must handle a `POST` at that concatenated path —
+enabling it without a matching route makes the boot check fail, and boot failure is
+fatal (see [Configuration](/docs/server/configuration/) and
+[Deployment](/docs/server/deployment/)).
