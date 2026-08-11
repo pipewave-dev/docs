@@ -14,7 +14,7 @@ if !acked {
 }
 ```
 
-The server attaches a server-generated ACK id to the outgoing message, and the client must reply with an ACK control frame carrying that id. `@pipewave/react` and `@pipewave/core` handle this handshake automatically; if you are writing a client SDK by hand, consult the current wire protocol specification for the exact frame shape rather than assuming the message-type/field layout from an older client.
+The server attaches a server-generated ACK id to the outgoing message, and the client must reply with an ACK control frame carrying that id. `@pipewave/react` and `@pipewave/core` handle this handshake automatically; if you are writing a client SDK by hand, consult the [wire protocol reference](/docs/reference/wire-protocol/) for the exact frame shape (control frame `0xCB`, carried through the `id` / `responseToId` / `ackId` fields) rather than assuming the message-type/field layout from an older client.
 
 ## Behavior
 

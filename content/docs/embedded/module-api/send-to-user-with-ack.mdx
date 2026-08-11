@@ -16,7 +16,7 @@ Returns `acked = true` as soon as any session responds. Useful when the user may
 
 > `SendToUserWithAck` is still considered experimental.
 
-`@pipewave/react` and `@pipewave/core` handle the underlying acknowledgment handshake automatically — you only need to reach for the wire-level details if you are writing a client SDK by hand, in which case consult the current wire protocol specification directly rather than this page.
+`@pipewave/react` and `@pipewave/core` handle the underlying acknowledgment handshake automatically — you only need to reach for the wire-level details if you are writing a client SDK by hand, in which case consult the [wire protocol reference](/docs/reference/wire-protocol/) directly rather than this page. That page documents the current ACK framing (control frame `0xCB`, carried through the `id` / `responseToId` / `ackId` fields).
 
 ## Behavior
 

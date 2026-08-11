@@ -95,6 +95,34 @@ describe('static export', () => {
     expect(urls).toBeGreaterThanOrEqual(mdxFiles().length);
   });
 
+  it('matches every sitemap <loc> to the emitted page’s own canonical URL', () => {
+    // Counting <loc> entries (previous test) only proves the sitemap has enough
+    // *rows* — it says nothing about whether those rows are actually right. A
+    // trailing-slash divergence (sitemap says `/docs/foo`, the page's own
+    // `rel="canonical"` says `/docs/foo/`) would sail through a count check.
+    // This test resolves each <loc> to the HTML file Next actually emitted for
+    // that path and asserts the two URLs are byte-for-byte identical.
+    const sitemapPath = join(OUT, 'sitemap.xml');
+    const sitemap = readFileSync(sitemapPath, 'utf8');
+    const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+    expect(locs.length).toBeGreaterThan(0);
+
+    for (const loc of locs) {
+      const pathname = new URL(loc).pathname; // e.g. "/" or "/docs/foo/"
+      const trimmed = pathname.replace(/^\/|\/$/g, ''); // "" or "docs/foo"
+      const htmlPath = trimmed === '' ? join(OUT, 'index.html') : join(OUT, trimmed, 'index.html');
+      expect(existsSync(htmlPath), `sitemap references ${loc} but ${htmlPath} was not emitted`).toBe(
+        true,
+      );
+      const html = readFileSync(htmlPath, 'utf8');
+      const canonicalMatch = html.match(/rel="canonical" href="([^"]+)"/);
+      expect(canonicalMatch, `${htmlPath} has no rel="canonical" link`).not.toBeNull();
+      expect(canonicalMatch![1], `sitemap <loc> ${loc} does not match ${htmlPath}'s canonical`).toBe(
+        loc,
+      );
+    }
+  });
+
   it('lists every page in llms.txt', () => {
     // Next may emit a route handler named `llms.txt` either as a plain file or as a
     // directory containing index.html, depending on trailingSlash handling. Resolve
