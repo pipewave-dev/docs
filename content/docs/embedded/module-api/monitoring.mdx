@@ -1,8 +1,10 @@
 ---
 title: "Monitoring"
-description: The Monitoring interface exposes connection statistics such as active anonymous and authenticated connection counts, scoped to the local instance.
+description: The Monitoring interface exposes both instance-local connection stats and deployment-wide totals, plus internal worker pool state, through separate methods with different scopes.
 ---
 
-`pw.Monitoring()` returns an interface for observing connection and system state, such
-as the number of active anonymous connections, authenticated connections, and distinct
-users, scoped to the current instance rather than the whole deployment.
+`pw.Monitoring()` returns an interface for observing connection and system state.
+Scope varies by method: `InsideActiveConnection` reports counts for the current
+instance only, `TotalActiveConnection` aggregates authenticated connections across
+every instance, and `WorkerPoolStats` reports the local worker pool's queue length,
+capacity, and cumulative dropped jobs.

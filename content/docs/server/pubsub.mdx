@@ -1,11 +1,14 @@
 ---
-title: "Pubsub: message schema and semantics"
-description: pipewave-server can publish and consume events over a configured pubsub backend for deployments that prefer asynchronous messaging to synchronous webhook callbacks.
+title: "Pubsub callback transport"
+description: pipewave-server can deliver fire-and-forget callback events over a pubsub broker instead of HTTP webhooks, provided the broker acknowledges messages durably rather than at-most-once.
 ---
 
-As an alternative to synchronous HTTP webhooks, server mode can integrate with your
-backend over pubsub, publishing events to a topic your services subscribe to instead
-of requiring a reachable HTTP endpoint.
+Server mode can emit its asynchronous, fire-and-forget callback events — the kind that
+must never block the caller — over a pubsub broker instead of an HTTP webhook. This is
+an alternate transport for that one class of event, not a replacement for the
+synchronous webhook callbacks or the REST admin API.
 
-This page documents the pubsub message envelope, supported backends, and how pubsub
-delivery compares to the webhook callback model.
+The broker must guarantee that a successful publish means the message was durably
+acknowledged; a broker that can only offer at-most-once delivery with no
+acknowledgment, such as plain Redis/Valkey pub/sub, does not qualify as a callback
+transport.
