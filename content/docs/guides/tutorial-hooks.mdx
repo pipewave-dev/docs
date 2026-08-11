@@ -83,7 +83,16 @@ them — the sending pod does not need to be the pod holding the WebSocket conne
 - Docker, for `docker compose up -d`
 - Go, for `go run .`
 - Node.js and pnpm, for the frontend
-- Ports `8080`, `29100`, and `29102` free on your machine
+- Ports `8081`, `29100`, and `29102` free on your machine
+
+The README says to free port `8080`, but that is not the port your browser actually
+talks to. `backend/docker-compose.yml` fronts three backend pods with an nginx
+container published as `"8081:80"`, and the frontend's
+`frontend-react/src/PipewaveWrapper.tsx` points `backendEndpoint` at
+`localhost:8081/pipewave`. Each Go backend pod listens on `:8080` only *inside* its
+own container — that port is never published to the host — so `8080` is not a port
+you need free on your machine for this example. `29100` (Valkey) and `29102`
+(Postgres) are correctly published to the host as given.
 
 ## Steps
 

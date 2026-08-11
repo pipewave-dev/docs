@@ -33,17 +33,45 @@ Auth failure on the admin API specifically returns `401` with code
 ## `aerror.ErrorCode` ranges
 
 Pipewave's Go source (`shared/aerror`) defines a single `ErrorCode` integer type whose
-numeric ranges determine the HTTP status it maps to:
+numeric ranges determine the HTTP status `HttpCode()` maps it to. Every check in
+`HttpCode()` uses strict `>`/`<` comparisons against a `start*`/`end*` pair, so a code
+must sit *strictly between* those two sentinels to match a range — landing exactly on
+a `start*`/`end*` boundary value does not count as being in the range (those sentinel
+constants are never assigned to a real error, so this only matters for reasoning about
+the boundaries themselves, not for any usable code):
 
 | Range | HTTP status | Purpose |
 |---|---|---|
-| `ErrOrigin` (`1`) | `400` | generic origin/passthrough error |
-| `10`–`99` (`start400`…`end400`) | `400 Bad Request` | invalid input and field validation errors |
-| `2000`–`2999` (`start401`…`end401`) | `401 Unauthorized` | authentication and session errors |
-| `4000`–`4999` (`start403`…`end403`) | `403 Forbidden` | authorization and rate-limit errors |
-| `3000`–`3999` (`start404`…`end404`) | `404 Not Found` | missing records |
-| `6000`+ (`start500`…`end500`) | `500 Internal Server Error` | unexpected/infrastructure errors |
-| `8000`+ (`start500NoTrace`…`end500NoTrace`) | `500 Internal Server Error` | internal errors deliberately not traced/logged with a stack trace |
+| `ErrOrigin` (`1`) | `505` (see note below) | generic origin/passthrough error |
+| `11`–`30` (strictly between `start400=10` and `end400=31`) | `400 Bad Request` | invalid input and field validation errors |
+| `2001`–`2018` (strictly between `start401=2000` and `end401=2019`) | `401 Unauthorized` | authentication and session errors |
+| `4001`–`4008` (strictly between `start403=4000` and `end403=4009`) | `403 Forbidden` | authorization and rate-limit errors |
+| `3001`–`3002` (strictly between `start404=3000` and `end404=3003`) | `404 Not Found` | missing records |
+| `8001`–`8002` (strictly between `start500NoTrace=8000` and `end500NoTrace=8003`) | `500 Internal Server Error` | internal errors deliberately not traced/logged with a stack trace |
+| `6001`–`6021` (strictly between `start500=6000` and `end500=6022`) | `500 Internal Server Error` | unexpected/infrastructure errors |
+
+The order above matches the order `HttpCode()` actually checks the ranges in — the
+`500NoTrace` range is checked *before* the general `500` range, though this has no
+practical effect since the two ranges do not overlap.
+
+### `ErrOrigin` is a documented bug, not a 400
+
+The doc comment on `ErrOrigin` claims "Origin error (Use origin message, 400)," but
+the code does not do that. `ErrOrigin` is declared in its own `const` block as
+`iota + 1`, so its value is `1` — a full 9 below where the 400 range actually starts
+(`start400 = 10`, and the range requires `e > start400`, i.e. `e >= 11`). Because `1`
+is below every range's lower bound, `ErrOrigin` fails all six range checks in
+`HttpCode()` and falls through to the function's final line:
+
+```go
+return http.StatusHTTPVersionNotSupported // unreachable
+```
+
+That comment is itself wrong: this line is not unreachable — passing `ErrOrigin` to
+`HttpCode()` reaches it and returns **505 HTTP Version Not Supported**, not 400. If
+your code relies on `ErrOrigin.HttpCode()` for a 400 response, it will not get one;
+treat this as a known discrepancy between the doc comment and the implementation
+rather than working around it silently.
 
 ### Selected codes by range
 

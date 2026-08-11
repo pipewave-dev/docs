@@ -253,6 +253,10 @@ send({
 })
 ```
 
+Live example: `AllInOneExample.tsx` in
+`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
+runnable demo of `usePipewave`.
+
 ## usePipewaveSend
 
 Send messages without subscribing to incoming messages. Returns `{ send }` only.
@@ -261,6 +265,10 @@ Send messages without subscribing to incoming messages. Returns `{ send }` only.
 const { send } = usePipewaveSend()
 await send({ id: 'uuid', msgType: 'MY_TYPE', data: encodedBytes })
 ```
+
+Live example: `SendOnlyExample.tsx` in
+`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
+runnable demo of `usePipewaveSend`.
 
 ## usePipewaveSendWaitAck
 
@@ -330,6 +338,10 @@ async function placeOrder(order: Order) {
 }
 ```
 
+Live example: `RequestResponseExample.tsx` in
+`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
+runnable demo of `usePipewaveSendWaitAck`.
+
 ## usePipewaveMessage
 
 Subscribe to incoming messages of a specific type.
@@ -348,6 +360,10 @@ usePipewaveMessage('CHAT_MSG', async (data: Uint8Array, id: string) => {
 - Connects on mount and disconnects on unmount, like every Pipewave hook (see
   [Connection lifecycle](#connection-lifecycle) above) — the connection is
   reference-counted, so mounting several hooks does not open several connections.
+
+Live example: `MessageSubscribeExample.tsx` in
+`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
+runnable demo of `usePipewaveMessage`.
 
 ## usePipewaveLatestMessage
 
@@ -369,6 +385,10 @@ const latest = usePipewaveLatestMessage<ChatMessage>('CHAT_MSG', {
 Returns `null` before the first message arrives. The `decode` function does not need
 to be memoized.
 
+Live example: `LatestMessageExample.tsx` in
+`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
+runnable demo of `usePipewaveLatestMessage`.
+
 ## usePipewaveMessageHistory
 
 Accumulate a sliding window of received messages with an explicit size limit.
@@ -387,6 +407,10 @@ const messages = usePipewaveMessageHistory<ChatMessage>('CHAT_MSG', {
 | `maxSize` | Yes | Maximum number of messages to keep; oldest items are dropped first |
 
 `maxSize` is required, so retention behavior is always explicit.
+
+The v1 docs pointed at a `MessageHistoryExample.tsx` live example, but no file by that
+name (or an equivalent) exists in the current example repo — there is no live example
+for this hook to link to.
 
 ## usePipewaveConnectionInfo
 
@@ -433,6 +457,11 @@ do not rely on `transport` alone to detect a switch. If you need the exact momen
 the `onTransportChange` callback on the provider's event handler (see
 [PipewaveProvider](#pipewaveprovider) above).
 
+Live example: `ConnectionStatusExample.tsx` in
+`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
+runnable demo of `usePipewaveConnectionInfo` (named `ConnectionInfoExample.tsx` in the
+older v1 docs; the file was since renamed).
+
 ## usePipewaveError
 
 Subscribe to error messages for a specific message type.
@@ -444,6 +473,10 @@ usePipewaveError('CHAT_MSG', async (error: string, id: string) => {
 ```
 
 The handler does not need to be memoized.
+
+Live example: `ErrorSubscribeExample.tsx` in
+`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
+runnable demo of `usePipewaveError`.
 
 ## usePipewaveResetConnection (removed)
 
