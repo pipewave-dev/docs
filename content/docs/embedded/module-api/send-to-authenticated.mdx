@@ -6,3 +6,11 @@ description: SendToAuthenticated sends a message to every authenticated client w
 `SendToAuthenticated` broadcasts to every currently authenticated session while
 skipping anonymous connections such as guests or pre-login pages. Use it for
 feature announcements or account-related notices meant only for signed-in users.
+
+```go
+aErr := h.i.Services().SendToAuthenticated(ctx, "feature_update", payload)
+```
+
+Use this for user-facing announcements that should not reach anonymous sessions such as guests, pre-auth pages, or onboarding flows.
+
+> **Live example:** [`go-embedded-example/02-hooks-demo`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo) is the runnable demo covering this API.

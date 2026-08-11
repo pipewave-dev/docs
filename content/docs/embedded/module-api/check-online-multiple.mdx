@@ -6,3 +6,10 @@ description: CheckOnlineMultiple checks the online status of many users in a sin
 `CheckOnlineMultiple` returns online status for a list of users in one query instead of
 one round trip per user. Use it whenever you need presence for a batch of users at
 once, such as rendering a contact list or a group roster.
+
+```go
+statuses, aErr := h.i.Services().CheckOnlineMultiple(ctx, []string{"user-1", "user-2", "user-3"})
+// statuses = map[string]bool{"user-1": true, "user-2": false, "user-3": true}
+```
+
+More efficient than calling `CheckOnline` in a loop — PostgreSQL uses a single `WHERE user_id = ANY($1)` query; DynamoDB queries each user in parallel.

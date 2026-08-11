@@ -6,3 +6,11 @@ description: SendToAll sends a message to every connected client, both authentic
 `SendToAll` delivers a message to every currently connected client on the deployment,
 regardless of authentication state. Use it for announcements that every visitor should
 see, such as a maintenance banner or a global status update.
+
+```go
+aErr := h.i.Services().SendToAll(ctx, "maintenance_banner", payload)
+```
+
+Use this when the message should reach all authenticated and anonymous clients.
+
+`SendToAll` is Pipewave's primary global-send API.

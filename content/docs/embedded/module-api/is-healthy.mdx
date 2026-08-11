@@ -6,3 +6,21 @@ description: IsHealthy reports whether the Pipewave instance has finished initia
 `IsHealthy` returns whether the Pipewave instance is fully initialized and ready to
 handle connections. Wire it into a health check endpoint for use as a Kubernetes
 readiness probe or similar orchestration check.
+
+```go
+if pw.IsHealthy() {
+    // Instance is ready
+}
+```
+
+Useful for Kubernetes readiness probes or health check endpoints:
+
+```go
+http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+    if !pw.IsHealthy() {
+        w.WriteHeader(http.StatusServiceUnavailable)
+        return
+    }
+    w.WriteHeader(http.StatusOK)
+})
+```

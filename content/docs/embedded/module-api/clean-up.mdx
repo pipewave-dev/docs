@@ -6,3 +6,15 @@ description: CleanUp clears expired connection and pending-message state, intend
 `CleanUp` removes expired connection records and buffered pending messages that have
 outlived their retention window. It is intended for maintenance jobs or admin tooling,
 not as a replacement for the TTL settings your repositories already enforce.
+
+```go
+aErr := h.i.Services().CleanUp(ctx)
+```
+
+Cleanup is important because Pipewave can temporarily retain:
+
+- authenticated sessions in `temp_disconnected`
+- transfer-ready sessions during graceful shutdown
+- buffered pending messages waiting for reconnect delivery
+
+Use this for explicit maintenance flows or admin tooling. Normal expiry handling should still be configured through your repositories and TTL settings.

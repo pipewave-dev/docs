@@ -8,3 +8,50 @@ Scope varies by method: `InsideActiveConnection` reports counts for the current
 instance only, `TotalActiveConnection` aggregates authenticated connections across
 every instance, and `WorkerPoolStats` reports the local worker pool's queue length,
 capacity, and cumulative dropped jobs.
+
+## InsideActiveConnection
+
+Get connection stats for **the current instance only** (not other instances behind the load balancer):
+
+```go
+summary, aErr := h.i.Monitoring().InsideActiveConnection(ctx)
+// summary.AnonymosConnection — number of unauthenticated connections
+// summary.UserConnection     — number of authenticated connections
+// summary.TotalUser          — number of distinct authenticated users
+```
+
+## TotalActiveConnection
+
+Get the **total number of authenticated connections** across **all instances**:
+
+```go
+total, aErr := h.i.Monitoring().TotalActiveConnection(ctx)
+```
+
+## WorkerPoolStats
+
+Get the current state of the internal worker pool:
+
+```go
+stats, aErr := h.i.Monitoring().WorkerPoolStats(ctx)
+// stats.Length   int   — current number of jobs queued in the pool
+// stats.Capacity int   — maximum capacity of the pool
+// stats.Dropped  int64 — cumulative jobs discarded because the pool was full
+```
+
+> **`Dropped` is the signal to watch.** `Length` near `Capacity` only tells you the pool is busy; a rising `Dropped` count means work is actively being thrown away. Alert on its rate of change, not its absolute value — it is a cumulative counter.
+
+**Example — exposing metrics via an HTTP endpoint:**
+
+```go
+http.HandleFunc("/internal/stats", func(w http.ResponseWriter, r *http.Request) {
+    ctx := r.Context()
+
+    inside, _ := pw.Monitoring().InsideActiveConnection(ctx)
+    total, _  := pw.Monitoring().TotalActiveConnection(ctx)
+    pool, _   := pw.Monitoring().WorkerPoolStats(ctx)
+
+    fmt.Fprintf(w, "inside: %s\ntotal: %d\npool: %s\n",
+        inside.String(), total, pool.String())
+})
+```

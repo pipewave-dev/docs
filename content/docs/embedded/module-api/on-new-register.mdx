@@ -6,3 +6,39 @@ description: OnNewRegister registers a callback invoked whenever a new WebSocket
 `OnNewRegister` lets you register a callback that runs each time a new connection is
 opened, keyed by a name you supply so it can be deregistered later. Use it for
 per-connection setup such as metrics or attaching application-level state.
+
+```go
+onNew := h.i.Services().OnNewRegister()
+
+onNew.Register("my-key", func(conn wsSv.WebsocketConn) error {
+    // Called each time a new connection is opened
+    return nil
+})
+
+// Remove the callback when no longer needed
+onNew.Deregister("my-key")
+```
+
+Each registered callback receives the new `WebsocketConn`. Returning an error from the callback rejects the connection — Pipewave closes the socket and responds `500` with your error text as the body.
+
+## The key is a named type
+
+```go
+type OnNewWsKeyName string
+
+Register(key OnNewWsKeyName, fn func(conn WebsocketConn) error)
+Deregister(key OnNewWsKeyName)
+```
+
+Untyped string literals like `"my-key"` work because Go converts them implicitly. A `string` **variable** does not — convert it explicitly:
+
+```go
+key := buildKey(tenantID)                  // string
+onNew.Register(wsSv.OnNewWsKeyName(key), fn) // conversion required
+```
+
+Registration is keyed, so re-registering the same key replaces the previous callback rather than adding a second one.
+
+> If you only need one connection hook for the lifetime of the process, `OnNewConnection` on [`types.Fns`](/docs/embedded/lifecycle-hooks/) is simpler — it registers into this same registry for you.
+
+> **Live example:** [`go-embedded-example/02-hooks-demo`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo) is the runnable demo covering this API.

@@ -7,3 +7,51 @@ description: GetUserSessions returns the details of every active session for a s
 details such as the owning container, connection type, and current status. Use it for
 admin tooling or to understand exactly how a user is currently connected across
 devices.
+
+```go
+sessions, aErr := h.i.Services().GetUserSessions(ctx, "user-123")
+// sessions = []delivery.SessionInfo{
+//   {UserID: "user-123", InstanceID: "tab-1", HolderID: "api-1",
+//    ConnectionType: voWs.WsCoreGobwas, Status: voWs.WsStatusConnected, ConnectedAt: ...},
+//   {UserID: "user-123", InstanceID: "mobile-1", HolderID: "api-2",
+//    ConnectionType: voWs.WsCoreLongPolling, Status: voWs.WsStatusTempDisconnected, ConnectedAt: ...},
+// }
+```
+
+## `SessionInfo` fields
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `UserID` | `string` | Authenticated user identifier |
+| `InstanceID` | `string` | Client instance / session identifier |
+| `HolderID` | `string` | Container currently responsible for the session |
+| `ConnectionType` | `voWs.WsCoreType` | Transport type — see values below |
+| `Status` | `voWs.WsStatus` | Lifecycle state — see values below |
+| `ConnectedAt` | `time.Time` | When this session was established |
+
+> `ConnectionType` and `Status` are **typed integer enums**, not strings. Comparing either against a string variable will not compile. Both implement `String()`, so use that for logging and `%s` formatting.
+
+### `ConnectionType` values
+
+| Constant | `String()` |
+|---|---|
+| `voWs.WsCoreGobwas` | `"gobwas"` |
+| `voWs.WsCoreLongPolling` | `"long_polling"` |
+
+### `Status` values
+
+| Constant | `String()` |
+|---|---|
+| `voWs.WsStatusConnected` | `"connected"` |
+| `voWs.WsStatusTempDisconnected` | `"temp_disconnected"` |
+| `voWs.WsStatusTransferring` | `"transferring"` |
+
+```go
+for _, s := range sessions {
+    if s.Status == voWs.WsStatusConnected {
+        log.Printf("%s live on %s via %s", s.InstanceID, s.HolderID, s.ConnectionType)
+    }
+}
+```
+
+This is the recommended API for debugging session ownership, reconnect state, and transport choice.

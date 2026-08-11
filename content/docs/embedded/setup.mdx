@@ -3,10 +3,142 @@ title: "Setup: NewPipewave and configuration wiring"
 description: Wire Pipewave into a Go backend by constructing a Pipewave instance with NewPipewave, supplying a ConfigStore, and mounting its handler onto your existing http.ServeMux.
 ---
 
-Setting up embedded mode means constructing a Pipewave instance, giving it a
-configuration source, and registering the callbacks it needs before it can accept
-connections.
+Every embedded Pipewave instance implements `delivery.ModuleDelivery`, the interface that exposes message sending, monitoring, health checks, migrations, and shutdown from the value returned by `pipewave.New()`.
 
 This page covers the `NewPipewave` constructor, the `ConfigStore` options for loading
 configuration from YAML or a Go struct, and mounting `pw.Mux()` alongside your other
-routes.
+routes. For the installation command and a runnable minimal setup, see the
+[embedded mode quickstart](/docs/getting-started/quickstart-embedded/).
+
+## The `ModuleDelivery` interface
+
+`delivery.ModuleDelivery` is the main entry point exposed by Pipewave. It provides access to messaging services, monitoring, health checks, and connection lifecycle hooks.
+
+```go
+type ModuleDelivery interface {
+    SetFns(fns *types.Fns)
+
+    Mux() *http.ServeMux
+    Services() ExportedServices
+    Monitoring() business.Monitoring
+    IsHealthy() bool
+    RunMigration() error
+    Shutdown()
+}
+```
+
+Inside your handler, embed `delivery.ModuleDelivery` to access all capabilities:
+
+```go
+type handleMsg struct {
+    i delivery.ModuleDelivery
+}
+```
+
+## Services
+
+### Sending
+
+| Method | Description |
+|--------|-------------|
+| [SendToAll](/docs/embedded/module-api/send-to-all/) | Send to every connected client |
+| [SendToAuthenticated](/docs/embedded/module-api/send-to-authenticated/) | Send only to authenticated clients |
+| [SendToAnonymous](/docs/embedded/module-api/send-to-anonymous/) | Send to unauthenticated connections |
+| [SendToUser](/docs/embedded/module-api/send-to-user/) | Send to all sessions of a specific user |
+| [SendToSession](/docs/embedded/module-api/send-to-session/) | Send to a specific session (tab/device) |
+| [SendToUsers](/docs/embedded/module-api/send-to-users/) | Send to multiple users at once |
+| [SendToSessionWithAck](/docs/embedded/module-api/send-to-session-with-ack/) | Send to a session and wait for acknowledgment |
+| [SendToUserWithAck](/docs/embedded/module-api/send-to-user-with-ack/) | Send to a user and wait for acknowledgment from any session |
+| [CleanUp](/docs/embedded/module-api/clean-up/) | Clean expired connection and pending-message state |
+
+### Connection State
+
+| Method | Description |
+|--------|-------------|
+| [CheckOnline](/docs/embedded/module-api/check-online/) | Check if a user has active connections |
+| [CheckOnlineMultiple](/docs/embedded/module-api/check-online-multiple/) | Check online status of multiple users |
+| [GetUserSessions](/docs/embedded/module-api/get-user-sessions/) | Get holder, transport, and lifecycle metadata for a user's sessions |
+
+### Connection Control
+
+| Method | Description |
+|--------|-------------|
+| [DisconnectSession](/docs/embedded/module-api/disconnect-session/) | Force-disconnect a specific session |
+| [DisconnectUser](/docs/embedded/module-api/disconnect-user/) | Force-disconnect all sessions of a user |
+
+### Lifecycle Hooks
+
+| Method | Description |
+|--------|-------------|
+| [OnNewRegister](/docs/embedded/module-api/on-new-register/) | Register callbacks for new connections |
+| [OnCloseRegister](/docs/embedded/module-api/on-close-register/) | Register callbacks for closed connections |
+
+## Monitoring
+
+| Method | Description |
+|--------|-------------|
+| [InsideActiveConnection](/docs/embedded/module-api/monitoring/#insideactiveconnection) | Connection stats for the current instance |
+| [TotalActiveConnection](/docs/embedded/module-api/monitoring/#totalactiveconnection) | Total authenticated connections across all instances |
+| [WorkerPoolStats](/docs/embedded/module-api/monitoring/#workerpoolstats) | Internal worker pool state |
+
+## Lifecycle
+
+| Method | Description |
+|--------|-------------|
+| [IsHealthy](/docs/embedded/module-api/is-healthy/) | Check if the instance is ready to handle connections |
+| [Shutdown](/docs/embedded/module-api/shutdown/) | Gracefully transfer sessions and shut down Pipewave |
+| [RunMigration](/docs/embedded/module-api/run-migration/) | Apply pending schema migrations explicitly |
+
+## Configuration highlights
+
+`go-pkg` adds a few important runtime concepts you should account for in production:
+
+- `INFO.CONTAINER_ID` identifies the current instance for targeted routing and ACK return paths (auto-generated when omitted)
+- `AUTO_MIGRATION` controls whether Pipewave creates or verifies backing storage on startup
+- `ACTIVE_CONNECTION` controls reconnect window behavior, including pending-message TTL
+- `PING_CHECKER` controls server-driven ping/pong liveness detection
+- `OTEL.LOG_LEVEL` controls observability verbosity
+
+See [Configuration](/docs/embedded/configuration/) for the full operational model.
+
+## Mount onto an existing server
+
+If your app already has an `http.ServeMux` or router, you can mount Pipewave under a sub-path using `http.StripPrefix`:
+
+```go
+func main() {
+    pw := pipewave.New(pipewave.PipewaveConfig{ /* ... */ })
+    pw.SetFns(&pwTypes.Fns{ /* ... */ })
+
+    mux := http.NewServeMux()
+    mux.HandleFunc("/api/health", healthHandler)
+    mux.HandleFunc("/api/users", usersHandler)
+
+    mux.Handle("/ws/", http.StripPrefix("/ws", pw.Mux()))
+
+    server := &http.Server{
+        Addr:    ":8080",
+        Handler: mux,
+    }
+    server.ListenAndServe()
+}
+```
+
+> The prefix you strip (`/ws`) must match the path registered on the mux (`/ws/`). Pipewave's internal routes will then be resolved relative to that prefix.
+
+Update the frontend `PipewaveProvider` to point to the new path:
+
+```tsx
+const config = new PipewaveModuleConfig({
+    backendEndpoint: '<your-api-url>/ws',
+    insecure: true,
+    getAccessToken: async () => accessToken.value,
+})
+```
+
+## What's next
+
+- Configure [InspectToken](/docs/embedded/inspect-token/) for your auth system
+- Implement [HandleMessage](/docs/embedded/handle-message/) for your business logic
+- Use the [Module API](/docs/embedded/module-api/send-to-user/) to push messages from your backend
+- Browse working examples at [github.com/pipewave-dev/example](https://github.com/pipewave-dev/example)

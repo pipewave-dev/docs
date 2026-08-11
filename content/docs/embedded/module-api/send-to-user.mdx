@@ -7,3 +7,32 @@ description: SendToUser delivers a message to every active session of a specific
 sessions are held by the local container or another one behind the load balancer. If a
 session is temporarily disconnected but still inside its reconnect window, the message
 can be buffered for delivery once it resumes.
+
+```go
+aErr := h.i.Services().SendToUser(ctx, userID, msgType, payload)
+```
+
+## How it works
+
+1. Pipewave looks up the user's session records.
+2. If a session is currently held by the local container, it is delivered directly.
+3. If a session is held by another container, the send is routed to that container.
+4. If an authenticated session is temporarily disconnected but still inside its reconnect window, the message can be buffered for later drain on reconnect.
+5. All eligible devices and tabs of that user receive the message.
+
+> Buffered delivery is bounded by TTL and scoped to reconnect recovery. It is not an offline durable queue.
+
+## Example
+
+```go
+import "github.com/vmihailenco/msgpack/v5"
+
+data, _ := msgpack.Marshal(NotificationPayload{
+    Title: "Order Shipped",
+    Body:  "Your order #1234 has been shipped",
+})
+
+aErr := h.i.Services().SendToUser(ctx, "user_123", "ORDER_UPDATE", data)
+```
+
+> **Live example:** [`go-embedded-example/02-hooks-demo`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo) is the runnable demo covering this API.

@@ -3,9 +3,316 @@ title: Embedded configuration reference
 description: Full reference for every configuration group Pipewave reads through its ConfigStore, including database, pubsub, worker pool, and info sections, loadable from YAML or a Go struct.
 ---
 
-Pipewave is configured through a `ConfigStore`, built either from one or more YAML
-files or directly from a Go struct. Every configuration group is documented on this
-page, from database connection settings to worker pool sizing.
+Pipewave reads its configuration from a `ConfigStore`, built via `ConfigFromYAML` or
+`ConfigFromStruct`, and this page lists every config group in `types.EnvType` — the
+key names, types, defaults, and validation rules that panic at boot when violated.
 
-Use this page as the canonical reference when you need the exact key name, type, or
-default for a specific setting rather than a walkthrough of initial setup.
+> Package: [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg)
+
+## Loading configuration
+
+The package exposes two helpers, both returning a `ConfigStore` you pass to `New()`:
+
+```go
+// From YAML files
+pw := pipewave.New(pipewave.PipewaveConfig{
+    ConfigStore: pipewave.ConfigFromYAML([]string{"config.yaml", "config.local.yaml"}),
+    // ...factories
+})
+
+// From a Go struct
+pw := pipewave.New(pipewave.PipewaveConfig{
+    ConfigStore: pipewave.ConfigFromStruct(pwTypes.EnvType{ /* ... */ }),
+    // ...factories
+})
+```
+
+`ConfigFromYAML` loads files **in order, and later files override earlier ones** — the usual `base.yaml` + `env-specific.yaml` layering. Every listed file is required; a missing one panics. Values can additionally be overridden by environment variables using the `APP` prefix.
+
+Both helpers apply defaults and then validate. **Validation failures panic at boot** — see [Validation rules](#validation-rules).
+
+## `INFO`
+
+Container identity, used for targeted routing, reconnect handoff, and cross-container ACK resolution.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `ENV` | string | — | **Required.** Panics if empty. Free-form; no fixed allow-list |
+| `POD_NAME` | string | — | Informational only |
+| `CONTAINER_ID` | string | auto-generated | Unique instance identity. Auto-generated when omitted, so you rarely need to set it |
+
+```yaml
+INFO:
+  ENV: "production"
+  POD_NAME: "api-pod-7"
+  CONTAINER_ID: "api-1"
+```
+
+## `ANONYMOUS_INSTANCE`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `SECRET` | string | — | **Required. Panics at boot if empty.** |
+
+This is the HMAC secret used to sign and verify server-issued anonymous instance IDs. It **must be identical across all replicas**: an anonymous session minted on one replica has to verify on whichever replica handles the next request. Give it the same treatment as any other production secret.
+
+## `AUTO_MIGRATION`
+
+A root-level boolean. See [Auto migration](#auto-migration) below.
+
+## `ACTIVE_CONNECTION`
+
+Controls connection retention and reconnect buffering.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `HEARTBEAT_CUTOFF` | duration | `60s` | A connection whose last heartbeat is older than this is treated as dead |
+| `PENDING_MSG_TTL` | duration | `2 × HEARTBEAT_CUTOFF` | How long messages are buffered for a reconnecting session |
+
+Must satisfy `PENDING_MSG_TTL >= HEARTBEAT_CUTOFF`.
+
+## `PING_CHECKER`
+
+Server-driven liveness detection, complementing the client heartbeat.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `PING_IDLE_AFTER` | duration | `20s` | Send a ping once a connection has been idle this long |
+| `PONG_TIMEOUT` | duration | `3s` | Close the connection if no pong arrives in this window |
+
+```yaml
+PING_CHECKER:
+  PING_IDLE_AFTER: "20s"
+  PONG_TIMEOUT: "3s"
+```
+
+## `RATE_LIMITER`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `USER_RATE` | int | `30` | Messages/sec per authenticated user |
+| `USER_BURST` | int | `60` | Burst allowance; must be `>= USER_RATE` |
+| `ANONYMOUS_RATE` | int | `5` | Messages/sec per anonymous connection |
+| `ANONYMOUS_BURST` | int | `10` | Must be `>= ANONYMOUS_RATE` |
+| `CONTROL_FRAME_RATE` | int | `5` | Ping frames/sec, per connection |
+| `CONTROL_FRAME_BURST` | int | `10` | Must be `>= CONTROL_FRAME_RATE` |
+| `ISSUE_TOKEN_IP_RATE` | int | `5` | `POST /issue-tmp-token` per second, per client IP |
+| `ISSUE_TOKEN_IP_BURST` | int | `20` | Must be `>= ISSUE_TOKEN_IP_RATE` |
+
+The last four exist for specific abuse paths, which is worth understanding before tuning them down:
+
+- **Control frames** are limited at the transport layer, independently of the application-level user/anonymous limiter. Without this, a client could flood pings and get the server to flood pongs back.
+- **Issue-token per IP** bounds how fast an attacker can churn through fresh anonymous sessions, since `/issue-tmp-token` is the sole mint point for anonymous instance IDs.
+
+## `WORKER_POOL`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `BUFFER` | int | `64` | Job queue capacity |
+| `UPPER_THRESHOLD` | int | `48` | Scale-up trigger; must be `> LOWER_THRESHOLD` |
+| `LOWER_THRESHOLD` | int | `16` | Scale-down trigger; must be `>= 0` |
+
+## `EXTRACT_HEADER`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `TRACE_ID_HEADER` | string | — | Header to read an inbound trace ID from |
+| `IP_HEADER` | string | — | Header to read the real client IP from, e.g. `X-Forwarded-For` behind a proxy |
+
+Set `IP_HEADER` when running behind a load balancer — the issue-token IP rate limiter depends on resolving the true client IP.
+
+## `CORS`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `ENABLED` | bool | `false` | |
+| `EXACTLY_ORIGINS` | []string | — | Exact-match allowed origins |
+| `REGEX_ORIGINS` | []string | — | Regex-matched allowed origins |
+
+> Enabling CORS with **both** origin lists empty panics at boot. Regex patterns are compiled during validation, so an invalid pattern also fails fast.
+
+## `OTEL`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `ENABLED` | bool | `false` | Validation below applies only when `true` |
+| `LOG_LEVEL` | int | `0` | Debug `-4`, Info `0`, Warn `4`, Error `8` |
+| `AUTO_INSTRUMENTATION` | bool | `false` | |
+| `EXPORTER_TYPE` | string | `discard` | One of `discard`, `stdout`, `file`, `otlp-grpc`, `otlp-http`. Any other value panics |
+| `FILE_PATH` | string | — | **Required when** `EXPORTER_TYPE: file` |
+| `COLLECTOR_ENDPOINT` | string | — | **Required when** `EXPORTER_TYPE` is `otlp-grpc` or `otlp-http` |
+| `COLLECTOR_INSECURE` | bool | `false` | Disable transport security to the collector |
+
+Note that `LOG_LEVEL` is a numeric slog level, not a string — `LOG_LEVEL: 4` for warn, not `LOG_LEVEL: "warn"`.
+
+## `VALKEY`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `PRIMARY_ADDRESS` | string | — | `host:port` |
+| `REPLICA_ADDRESS` | string | — | Optional read replica |
+| `PASSWORD` | string | — | |
+| `DB_INDEX` | int | `0` | |
+
+## `POSTGRES`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `CREATE_TABLES` | bool | `false` | |
+| `HOST` | string | — | |
+| `PORT` | int | — | |
+| `DB_NAME` | string | — | |
+| `USER` | string | — | |
+| `PASSWORD` | string | — | |
+| `SSL_MODE` | string | — | `disable` or `require` |
+| `MAX_CONNS` | int32 | — | Pool maximum |
+| `MIN_CONNS` | int32 | — | Pool minimum |
+
+## `DYNAMODB`
+
+An alternative to `POSTGRES`. Supply the matching `RepositoryFactory`.
+
+| Key | Type | Notes |
+|---|---|---|
+| `CREATE_TABLES` | bool | Create tables on startup |
+| `REGION` | string | AWS region |
+| `ENDPOINT` | string? | Override for local DynamoDB |
+| `ROLE` | string? | Role to assume |
+| `PROFILE` | string? | Shared-credentials profile |
+| `STATIC_ACCESS_KEY` | string? | Prefer roles or profiles in production |
+| `STATIC_SECRET_KEY` | string? | |
+| `TABLES` | block | Table names, below |
+
+`DYNAMODB.TABLES` keys: `ACTIVE_CONNECTION`, `PENDING_MESSAGE`, `FCM_DEVICE`, `GROUP`, `USER`, `USER_GROUP`, `NOTI_CONTENT`, `G_NOTI`, `U_NOTI`, `NOTI_TIME_BUCKET`.
+
+The two that matter for core Pipewave operation are `ACTIVE_CONNECTION` and `PENDING_MESSAGE`; the rest belong to the notification feature set.
+
+## Validation rules
+
+Configuration is validated at boot, and **failures panic** rather than degrade. The full list:
+
+| Rule | Panic when |
+|---|---|
+| `INFO.ENV` | empty |
+| `ANONYMOUS_INSTANCE.SECRET` | empty |
+| `CORS` | `ENABLED: true` with both origin lists empty, or an uncompilable regex |
+| `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` | `<= 0` |
+| `ACTIVE_CONNECTION.PENDING_MSG_TTL` | `< HEARTBEAT_CUTOFF` |
+| `PING_CHECKER.PING_IDLE_AFTER` | `<= 0` |
+| `PING_CHECKER.PONG_TIMEOUT` | `<= 0` |
+| `RATE_LIMITER.*_RATE` | any rate `<= 0` |
+| `RATE_LIMITER.*_BURST` | any burst `<` its matching rate |
+| `WORKER_POOL.BUFFER` | `<= 0` |
+| `WORKER_POOL.UPPER_THRESHOLD` | `<= 0`, or `<= LOWER_THRESHOLD` |
+| `WORKER_POOL.LOWER_THRESHOLD` | `< 0` |
+| `OTEL.EXPORTER_TYPE` | not in the allowed list (when `ENABLED`) |
+| `OTEL.FILE_PATH` | empty with `EXPORTER_TYPE: file` |
+| `OTEL.COLLECTOR_ENDPOINT` | empty with `EXPORTER_TYPE: otlp-grpc` or `otlp-http` |
+
+> The `PENDING_MSG_TTL` panic message reads "must be greater than heartbeat cutoff", but the code checks `< HEARTBEAT_CUTOFF` — equal values are accepted. The rule is `>=`.
+
+Blocks you omit entirely are allocated as zero values and then defaulted, so leaving out `WORKER_POOL` is fine. Omitting `ANONYMOUS_INSTANCE` is not — it has no default.
+
+## Complete YAML example
+
+Minimal but valid, with defaults shown as comments:
+
+```yaml
+INFO:
+  ENV: "production" # required
+  POD_NAME: "pipewave-1" # optional, informational
+  # CONTAINER_ID: auto-generated when omitted
+
+AUTO_MIGRATION: true
+
+ANONYMOUS_INSTANCE:
+  SECRET: "change-me" # required; identical across all replicas
+
+ACTIVE_CONNECTION:
+  HEARTBEAT_CUTOFF: "60s" # default 60s
+  PENDING_MSG_TTL: "120s" # default 2x cutoff; must be >= cutoff
+
+PING_CHECKER:
+  PING_IDLE_AFTER: "20s" # default 20s
+  PONG_TIMEOUT: "3s" # default 3s
+
+RATE_LIMITER:
+  USER_RATE: 30 # default 30
+  USER_BURST: 60 # default 60
+  ANONYMOUS_RATE: 5 # default 5
+  ANONYMOUS_BURST: 10 # default 10
+  CONTROL_FRAME_RATE: 5 # default 5
+  CONTROL_FRAME_BURST: 10 # default 10
+  ISSUE_TOKEN_IP_RATE: 5 # default 5
+  ISSUE_TOKEN_IP_BURST: 20 # default 20
+
+WORKER_POOL:
+  BUFFER: 64 # default 64
+  UPPER_THRESHOLD: 48 # default 48
+  LOWER_THRESHOLD: 16 # default 16
+
+EXTRACT_HEADER:
+  TRACE_ID_HEADER: "X-Trace-ID"
+  IP_HEADER: "X-Forwarded-For"
+
+CORS:
+  ENABLED: true
+  EXACTLY_ORIGINS:
+    - "https://app.example.com"
+
+OTEL:
+  ENABLED: false
+  LOG_LEVEL: 0 # Debug -4, Info 0, Warn 4, Error 8
+  EXPORTER_TYPE: "discard" # discard | stdout | file | otlp-grpc | otlp-http
+
+VALKEY:
+  PRIMARY_ADDRESS: "localhost:6379"
+
+POSTGRES:
+  CREATE_TABLES: true
+  HOST: "localhost"
+  PORT: 5432
+  DB_NAME: "pipewave"
+  USER: "pipewave"
+  PASSWORD: "pipewave"
+  SSL_MODE: "disable"
+  MAX_CONNS: 15
+  MIN_CONNS: 1
+```
+
+## Auto migration
+
+`AUTO_MIGRATION` gates what happens to your schema during adapter construction — that is, before `New()` returns:
+
+| Value | Startup behaviour |
+|---|---|
+| `true` | migrations run automatically |
+| `false` | the schema is **verified** instead. Startup fails if the database is behind the binary, rather than silently running against a stale schema |
+
+Note that `false` does not mean "do nothing" — it means "check, and refuse to start if wrong".
+
+Migration is also available as an explicit call: [`RunMigration()`](/docs/embedded/module-api/run-migration/) always migrates regardless of this flag, which is how `pipewave-server` makes migration a deliberate, logged boot step. Migration is idempotent and takes a row lock on its version record, so it is safe to call from several replicas at once.
+
+This matters for both PostgreSQL and DynamoDB.
+
+## Persistence model
+
+### PostgreSQL
+
+The `active_connections` table carries runtime metadata:
+
+- `instance_id` replaces `session_id`
+- `connection_type` records WebSocket vs long polling
+- `status` tracks lifecycle state
+- `connected_at` records session start time
+- `holder_id` is central to targeted routing
+
+A `pending_messages` table backs reconnect buffering.
+
+### DynamoDB
+
+The active-connection sort key uses `InstanceID`, and a separate pending-message table is part of the runtime model. Buffered reconnect delivery is not just an in-memory concern.
+
+## Logging and observability
+
+`OTEL.LOG_LEVEL` lets you reduce noisy lifecycle logs in production while still keeping transport and routing visibility when needed. Pipewave also provides `OnReadError` and `OnWriteError` hooks on `types.Fns` for transport-level diagnostics — see [Lifecycle and error hooks](/docs/embedded/lifecycle-hooks/).

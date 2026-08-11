@@ -6,3 +6,18 @@ description: SendToSessionWithAck sends a message to a specific session and bloc
 `SendToSessionWithAck` sends to one specific session and waits for the client to
 acknowledge receipt within a timeout you supply, returning whether the acknowledgment
 arrived in time. Use it when you need delivery confirmation rather than a fire-and-forget send.
+
+```go
+acked, aErr := h.i.Services().SendToSessionWithAck(ctx, "user-123", "instance-abc", "payment_update", payload, 5*time.Second)
+if !acked {
+    // Client did not acknowledge within 5 seconds
+}
+```
+
+The server sends the message with an ACK id in the `a` field. The client must reply with an ACK frame (message type byte `203`, ACK id in the binary field). See [the ACK protocol](/docs/embedded/module-api/send-to-user-with-ack/#ack-protocol) for the exact shape.
+
+## Behavior
+
+- ACK resolution works across containers. The waiting caller does not have to be on the same container as the client session.
+- If the target authenticated session is in `temp_disconnected`, the message may be buffered and delivered after reconnect.
+- If the session is in `transferring` during graceful shutdown, the message may be preserved for later delivery but still return `acked = false` before the reconnect finishes.

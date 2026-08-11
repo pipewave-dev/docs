@@ -3,9 +3,155 @@ title: "HandleMessage: the message handling callback"
 description: HandleMessage is the interface you implement to process incoming Pipewave binary frames, switching on message type to run your application's business logic.
 ---
 
-`HandleMessage` is where your application logic for multiplexed message types lives.
-Pipewave decodes the incoming binary frame and calls your implementation with the
-message type and payload, and you return the response type and payload to send back.
+`HandleMessage` processes incoming Pipewave binary frames from clients: Pipewave decodes
+the frame and calls your implementation with the message type and payload, and you
+return a response type, response payload, and error to send back.
 
-This page documents the `HandleMessage` interface, the message-type dispatch pattern,
-and how errors returned from your handler are surfaced to the client.
+> Package: [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg) · See also: [examples](https://github.com/pipewave-dev/example)
+
+## Interface
+
+`HandleMessage` is an interface that requires implementing the `HandleMessage` method:
+
+```go
+type HandleMessage interface {
+    HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (outputType string, res []byte, err error)
+}
+```
+
+### Parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `ctx` | `context.Context` | Request context |
+| `auth` | `pwTypes.WebsocketAuth` | Authenticated user info |
+| `inputType` | `string` | The message type identifier sent by the client |
+| `data` | `[]byte` | The binary payload (typically MessagePack-encoded) |
+
+### Return Values
+
+| Value | Type | Description |
+|-------|------|-------------|
+| `outputType` | `string` | The response message type sent back to the client. Return `""` for no response |
+| `res` | `[]byte` | The response binary payload |
+| `err` | `error` | Return an error to send an error frame to the client |
+
+## Creating a Handler
+
+Create a struct that holds a reference to the Pipewave instance, which gives you access to the Services API:
+
+```go
+import (
+    "github.com/pipewave-dev/go-pkg/core/delivery"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+    "github.com/vmihailenco/msgpack/v5"
+)
+
+type handleMsg struct {
+    i delivery.ModuleDelivery
+}
+```
+
+Register it via `SetFns`:
+
+```go
+pw := pipewave.New(pipewave.PipewaveConfig{...})
+
+pw.SetFns(&pwTypes.Fns{
+    HandleMessage: &handleMsg{i: pw},
+    // ...other functions
+})
+```
+
+## Example: Echo Server
+
+```go
+func (h *handleMsg) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (string, []byte, error) {
+    return "ECHO_RESPONSE", data, nil
+}
+```
+
+That's it! The client sends any typed binary payload, and the server returns it as `ECHO_RESPONSE`. This is a good starting point to verify your setup works before adding business logic.
+
+> Pipewave's transport runtime is binary-first. Unsupported raw text frames are not treated as a built-in echo/demo path by the server.
+
+## Example: Chat Application
+
+```go
+const (
+    MsgTypeChatSendMsg     = "CHAT_SEND_MSG"
+    MsgTypeChatTyping      = "CHAT_TYPING"
+    MsgTypeChatIncomingMsg = "CHAT_INCOMING_MSG"
+    MsgTypeChatUserTyping  = "CHAT_USER_TYPING"
+    MsgTypeChatAck         = "CHAT_ACK"
+    MsgTypeChatFail        = "CHAT_FAIL"
+)
+
+type ChatSendMsg struct {
+    ToUserID string `msgpack:"to_user_id"`
+    Content  string `msgpack:"content"`
+}
+
+type ChatIncomingMsg struct {
+    FromUserID string `msgpack:"from_user_id"`
+    Content    string `msgpack:"content"`
+    Timestamp  int64  `msgpack:"timestamp"`
+}
+
+func (h *handleMsg) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (string, []byte, error) {
+    switch inputType {
+    case MsgTypeChatSendMsg:
+        var msg ChatSendMsg
+        if err := msgpack.Unmarshal(data, &msg); err != nil {
+            return "", nil, nil
+        }
+
+        isOnline, err := h.i.Services().CheckOnline(ctx, msg.ToUserID)
+        if err != nil || !isOnline {
+            return MsgTypeChatFail, mustMarshal(ChatSendMsgFail{Reason: "User is not online"}), nil
+        }
+
+        err = h.i.Services().SendToUser(ctx, msg.ToUserID, MsgTypeChatIncomingMsg,
+            mustMarshal(ChatIncomingMsg{
+                FromUserID: auth.UserID,
+                Content:    msg.Content,
+                Timestamp:  time.Now().Unix(),
+            }))
+        if err != nil {
+            return MsgTypeChatFail, mustMarshal(ChatSendMsgFail{Reason: "Failed to send message"}), nil
+        }
+
+        return MsgTypeChatAck, mustMarshal(ChatSendMsgAck{Ok: true}), nil
+
+    case MsgTypeChatTyping:
+        var typing ChatTyping
+        if err := msgpack.Unmarshal(data, &typing); err != nil {
+            return "", nil, nil
+        }
+        h.i.Services().SendToUser(ctx, typing.ToUserID, MsgTypeChatUserTyping,
+            mustMarshal(ChatUserTyping{FromUserID: auth.UserID}))
+        return "", nil, nil
+
+    default:
+        return "", nil, nil
+    }
+}
+
+func mustMarshal(v any) []byte {
+    b, err := msgpack.Marshal(v)
+    if err != nil {
+        panic(err)
+    }
+    return b
+}
+```
+
+## Key Points
+
+- the handler receives `delivery.ModuleDelivery`, which gives access to `Services()` for cross-user messaging
+- use `h.i.Services().SendToUser()` to forward messages to other connected users
+- use `h.i.Services().CheckOnline()` to verify if a user is currently connected
+- return `"", nil, nil` when no response should be sent back to the sender
+- return a non-nil `error` to send an error frame back to the client; the connection is not closed on handler error
+
+> **Live example:** [`go-embedded-example/03-simple-chat`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/03-simple-chat) implements a complete chat handler over msgpack.

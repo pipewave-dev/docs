@@ -7,3 +7,52 @@ description: RunMigration applies pending schema migrations to the configured re
 Most deployments never need to call it directly, since automatic migration already runs
 during adapter construction — this is for cases where you manage migrations
 explicitly.
+
+```go
+if err := pw.RunMigration(); err != nil {
+    log.Fatalf("run migration: %v", err)
+}
+```
+
+Returns an error rather than panicking, so you decide whether a migration failure is fatal.
+
+## When you need to call it
+
+You usually do not. `AUTO_MIGRATION` already handles migrations during adapter construction — before `New()` returns:
+
+| `AUTO_MIGRATION` | Behaviour at startup |
+|---|---|
+| `true` | migrations run automatically |
+| `false` | the schema is **verified** instead; startup fails if the database is behind the binary |
+
+`RunMigration()` is the explicit escape hatch for the same work. It ignores `AUTO_MIGRATION` and always migrates. Reach for it when you want migration to be a deliberate step you control and log, as `pipewave-server` does:
+
+```go
+pw.SetFns(fns)
+
+if err := pw.RunMigration(); err != nil {
+    fatal("run migration", err)
+}
+
+// only start serving once the schema is known-good
+server := &http.Server{Addr: ":8080", Handler: pw.Mux()}
+```
+
+> With `AUTO_MIGRATION: true` **and** an explicit `RunMigration()` call, migration is attempted twice. That is harmless — the second call is a no-op — but the first attempt is the one that can fail your boot.
+
+## Behaviour
+
+- **Idempotent.** Progress is tracked in a `schema_version` table. When the recorded version already equals the binary's latest migration, the call commits a no-op and returns `nil`.
+- **Safe from multiple replicas.** The whole operation runs in one transaction and takes a row lock (`SELECT ... FOR UPDATE`) on the version row, so concurrent containers serialize: one migrates, the others observe the new version and no-op. You do not need an external lock or an init container.
+- **Refuses to downgrade.** If the database version is *newer* than the binary, it returns an error rather than attempting a rollback. This is what stops an old replica from corrupting a schema already migrated by a newer deploy.
+- **All or nothing.** Migrations are applied inside the transaction and rolled back together on failure, so a partial upgrade is not left behind.
+
+## DynamoDB
+
+The DynamoDB adapter implements the same method, but the work is table creation rather than versioned SQL migration. It is governed by `DYNAMODB.CREATE_TABLES` and the `DYNAMODB.TABLES` block — see [Configuration](/docs/embedded/configuration/).
+
+## Related
+
+- [Configuration](/docs/embedded/configuration/) — `AUTO_MIGRATION`, `POSTGRES`, `DYNAMODB`
+- [IsHealthy](/docs/embedded/module-api/is-healthy/) — readiness after startup
+- [Shutdown](/docs/embedded/module-api/shutdown/) — graceful teardown

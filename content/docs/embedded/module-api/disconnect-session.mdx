@@ -6,3 +6,9 @@ description: DisconnectSession force-disconnects one specific session of a user,
 `DisconnectSession` closes a single named session — one tab or device — of a user.
 The request is routed to whichever container currently owns that session, and the
 same close callbacks fire as for a normal disconnect.
+
+```go
+aErr := h.i.Services().DisconnectSession(ctx, "user-123", "instance-abc")
+```
+
+This works across multiple containers. The container that currently owns the session closes the transport, and normal close callbacks still run.

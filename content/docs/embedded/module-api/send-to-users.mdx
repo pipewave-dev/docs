@@ -6,3 +6,10 @@ description: SendToUsers sends a message to multiple specified users in a single
 `SendToUsers` sends the same message to a list of users at once. The payload is
 serialized a single time and delivered to every active session of every target user,
 which is more efficient than calling `SendToUser` in a loop.
+
+```go
+userIDs := []string{"user-1", "user-2", "user-3"}
+aErr := h.i.Services().SendToUsers(ctx, userIDs, "team_update", payload)
+```
+
+More efficient than calling `SendToUser` in a loop — the payload is serialized once and delivered to all target users. Each user receives the message on all their active sessions.
