@@ -1,0 +1,9 @@
+---
+title: "RunMigration"
+description: RunMigration applies pending schema migrations to the configured repository and returns an error instead of panicking, letting you decide whether a failure is fatal.
+---
+
+`RunMigration` applies any pending schema migrations for the configured repository.
+Most deployments never need to call it directly, since automatic migration already runs
+during adapter construction — this is for cases where you manage migrations
+explicitly.

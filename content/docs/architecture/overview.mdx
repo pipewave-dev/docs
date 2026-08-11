@@ -1,0 +1,11 @@
+---
+title: Architecture overview
+description: Pipewave sits between clients and your backend, handling WebSocket and long-polling transport, session state, and message routing so your application code only deals with typed messages.
+---
+
+Pipewave manages the real-time transport layer end to end: accepting connections,
+issuing and validating session tokens, tracking which sessions belong to which user,
+and routing messages to the right session even when it lives on a different container.
+
+This page maps the major components — transport, session store, routing, and pubsub —
+and how they interact, before the following pages go into each one in detail.

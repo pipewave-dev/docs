@@ -1,0 +1,8 @@
+---
+title: "OnNewRegister"
+description: OnNewRegister registers a callback invoked whenever a new WebSocket connection is established, with support for registering and later deregistering by key.
+---
+
+`OnNewRegister` lets you register a callback that runs each time a new connection is
+opened, keyed by a name you supply so it can be deregistered later. Use it for
+per-connection setup such as metrics or attaching application-level state.

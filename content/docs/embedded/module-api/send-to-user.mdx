@@ -1,0 +1,9 @@
+---
+title: "SendToUser"
+description: SendToUser delivers a message to every active session of a specific user, automatically routing across containers so all of that user's open tabs and devices receive it.
+---
+
+`SendToUser` sends to every active session belonging to a single user, whether those
+sessions are held by the local container or another one behind the load balancer. If a
+session is temporarily disconnected but still inside its reconnect window, the message
+can be buffered for delivery once it resumes.

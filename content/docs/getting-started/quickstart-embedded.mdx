@@ -1,0 +1,11 @@
+---
+title: "Quickstart: embedded mode"
+description: Install github.com/pipewave-dev/go-pkg, implement the InspectToken and HandleMessage callbacks, and mount Pipewave's handler in your existing Go HTTP server in about five minutes.
+---
+
+This quickstart gets a Go backend accepting real-time connections through Pipewave's
+embedded mode, where Pipewave runs as a library inside your own process rather than as
+a separate service.
+
+You will install the Go package, wire up authentication and message handling, and mount
+the resulting `http.ServeMux` alongside your existing routes.

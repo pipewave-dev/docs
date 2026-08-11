@@ -1,0 +1,12 @@
+---
+title: Scaling Pipewave horizontally
+description: Pipewave scales across multiple containers by persisting session ownership and routing messages to whichever instance currently holds a session, without requiring sticky load-balancer sessions.
+---
+
+Because session state — which instance holds a connection, and whether it is
+authenticated, temporarily disconnected, or transferring — is persisted rather than
+kept only in process memory, Pipewave can route a message to the correct instance even
+when your load balancer has no session affinity configured.
+
+This page explains the multi-instance routing model and what you need to configure to
+run more than one Pipewave instance behind a shared load balancer.

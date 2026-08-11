@@ -1,0 +1,11 @@
+---
+title: "HandleMessage: the message handling callback"
+description: HandleMessage is the interface you implement to process incoming Pipewave binary frames, switching on message type to run your application's business logic.
+---
+
+`HandleMessage` is where your application logic for multiplexed message types lives.
+Pipewave decodes the incoming binary frame and calls your implementation with the
+message type and payload, and you return the response type and payload to send back.
+
+This page documents the `HandleMessage` interface, the message-type dispatch pattern,
+and how errors returned from your handler are surfaced to the client.

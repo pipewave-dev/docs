@@ -1,0 +1,11 @@
+---
+title: "Webhooks: body schema and semantics"
+description: pipewave-server notifies your backend of events like authentication and incoming messages through signed HTTP callbacks posted to a single configured base URL.
+---
+
+In server mode, Pipewave calls your backend over HTTP instead of invoking in-process Go
+hooks. Every event posts to the same configured base URL, with the specific event type
+carried in the envelope so your receiver can dispatch on it.
+
+This page documents the callback envelope shape, the Ed25519 request-signing scheme
+used to verify each callback, and the payload for each event type.

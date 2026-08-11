@@ -1,0 +1,12 @@
+---
+title: "Wire protocol reference"
+description: Pipewave transmits messages as binary MessagePack frames with a compact single-letter key envelope, including two reserved single-byte message types for internal transport signaling.
+---
+
+Every message on the wire is a binary frame encoded with MessagePack, using
+single-letter keys to keep frames compact. This page documents the exact envelope
+shape, the reserved internal message types, and how application message types are
+distinguished from them.
+
+Understanding this protocol is not required to use any SDK — it is intended for
+developers implementing a custom client or debugging at the byte level.

@@ -1,0 +1,8 @@
+---
+title: "CheckOnlineMultiple"
+description: CheckOnlineMultiple checks the online status of many users in a single batched database query, avoiding the cost of calling CheckOnline in a loop.
+---
+
+`CheckOnlineMultiple` returns online status for a list of users in one query instead of
+one round trip per user. Use it whenever you need presence for a batch of users at
+once, such as rendering a contact list or a group roster.

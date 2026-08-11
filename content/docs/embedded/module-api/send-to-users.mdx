@@ -1,0 +1,8 @@
+---
+title: "SendToUsers"
+description: SendToUsers sends a message to multiple specified users in a single call, serializing the payload once and publishing it to all of their active sessions.
+---
+
+`SendToUsers` sends the same message to a list of users at once. The payload is
+serialized a single time and delivered to every active session of every target user,
+which is more efficient than calling `SendToUser` in a loop.

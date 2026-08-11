@@ -1,0 +1,12 @@
+---
+title: Connection lifecycle
+description: A Pipewave connection moves through token issuance, handshake, an active connected state with heartbeats, and a close or temporary-disconnect transition, each with defined callbacks.
+---
+
+Every client connection passes through the same lifecycle regardless of transport:
+a short-lived token is issued, the client opens a WebSocket or long-polling session,
+Pipewave validates the token via your `InspectToken` callback, and the connection
+becomes active.
+
+This page walks through each stage — handshake, heartbeat, and close — and the hooks
+your application can observe at each transition.

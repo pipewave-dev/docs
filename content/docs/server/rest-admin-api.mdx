@@ -1,0 +1,11 @@
+---
+title: "REST admin API"
+description: The REST admin API exposed on pipewave-server's admin listener is the server-mode equivalent of the exported Go services in embedded mode, covering sends, presence, and monitoring.
+---
+
+Your backend drives `pipewave-server` through its admin API — the same capabilities
+as the embedded mode's `Services()` and `Monitoring()` interfaces, exposed as HTTP
+endpoints instead of Go method calls.
+
+This page documents authentication, request and error conventions, and the full list
+of endpoints for sending messages, managing sessions, and checking presence.

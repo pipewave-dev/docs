@@ -1,22 +1,17 @@
 import Link from 'next/link';
 
-// The brief's reference copy links each card to a dedicated modes page
-// (/docs/modes/embedded-mode, /docs/modes/server-mode). Those pages don't
-// exist yet — only content/docs/index.mdx is built — so linking to them
-// would fail the "no broken internal links" test. Both cards point at
-// /docs/ instead until the real pages land.
 const MODES = [
   {
     name: 'Embedded mode',
     tagline: 'For Go services',
     body: 'Run Pipewave in-process inside your Go application. No intermediate network hop between your business logic and the connection layer — you call Go methods directly.',
-    href: '/docs/',
+    href: '/docs/modes/embedded-mode/',
   },
   {
     name: 'Server mode',
     tagline: 'For any language',
     body: 'Run Pipewave as a standalone server and integrate over HTTP webhooks or a pubsub topic. Your application can be written in any language.',
-    href: '/docs/',
+    href: '/docs/modes/server-mode/',
   },
 ];
 

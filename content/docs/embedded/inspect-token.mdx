@@ -1,0 +1,11 @@
+---
+title: "InspectToken: the authentication callback"
+description: InspectToken is the required callback that Pipewave calls on every WebSocket upgrade or long-polling session start, bridging Pipewave to your own authentication system.
+---
+
+`InspectToken` is called whenever a client initiates a WebSocket upgrade or a
+long-polling session, and its return values decide whether the connection is treated
+as authenticated, anonymous, or rejected outright.
+
+This page documents the callback's signature, its parameters and return values, and
+how to map your own token format — JWT or otherwise — onto Pipewave's session model.

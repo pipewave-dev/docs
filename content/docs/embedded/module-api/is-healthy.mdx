@@ -1,0 +1,8 @@
+---
+title: "IsHealthy"
+description: IsHealthy reports whether the Pipewave instance has finished initializing and is ready to accept connections, intended for Kubernetes readiness probes.
+---
+
+`IsHealthy` returns whether the Pipewave instance is fully initialized and ready to
+handle connections. Wire it into a health check endpoint for use as a Kubernetes
+readiness probe or similar orchestration check.

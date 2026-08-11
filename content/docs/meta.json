@@ -1,1 +1,4 @@
-{ "title": "Documentation", "pages": ["index"] }
+{
+  "title": "Documentation",
+  "pages": ["index", "getting-started", "modes", "architecture", "embedded", "server", "sdk", "guides", "reference"]
+}

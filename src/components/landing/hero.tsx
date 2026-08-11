@@ -1,11 +1,6 @@
 import Link from 'next/link';
 import { SITE } from '@/lib/site';
 
-// Both CTAs deliberately point at real, already-emitted pages. The natural
-// deep link for "Get started" would be a getting-started/quickstart page,
-// but that content does not exist yet (a later task owns it) — linking to it
-// now would fail the build-output "no broken internal links" test. Re-point
-// this at the quickstart page once it lands.
 export default function Hero() {
   return (
     <section className="mx-auto max-w-5xl px-6 py-24 text-center">
@@ -19,7 +14,7 @@ export default function Hero() {
       </p>
       <div className="mt-10 flex flex-wrap items-center justify-center gap-4">
         <Link
-          href="/docs/"
+          href="/docs/getting-started/quickstart-embedded/"
           className="rounded-lg bg-fd-primary px-6 py-3 font-medium text-fd-primary-foreground"
         >
           Get started

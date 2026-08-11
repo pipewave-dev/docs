@@ -1,0 +1,11 @@
+---
+title: "Built-in message type reference"
+description: Reference for Pipewave's reserved, transport-level message types, distinct from the application-defined message types your HandleMessage implementation dispatches on.
+---
+
+Beyond the application message types you define yourself, Pipewave reserves a small
+number of message types for transport-level signaling such as acknowledgment frames.
+This page lists each reserved type, its byte value, and the frame shape it carries.
+
+Application message types never collide with these, since reserved types travel on an
+internal path and are never surfaced to your message handler.

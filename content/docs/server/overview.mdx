@@ -1,0 +1,11 @@
+---
+title: "Server mode overview"
+description: pipewave-server packages the real-time core as a standalone container that any backend language can drive over a REST admin API and signed HTTP callbacks.
+---
+
+`pipewave-server` runs Pipewave as its own container rather than as an imported Go
+library. Your backend calls a REST admin API to send messages, disconnect sessions,
+and check presence, and receives signed HTTP callbacks in place of injected Go hooks.
+
+The end-client surface is unchanged from embedded mode: browsers and mobile clients
+still connect over the same WebSocket, long-polling, and token endpoints either way.

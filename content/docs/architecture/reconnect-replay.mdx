@@ -1,0 +1,11 @@
+---
+title: Reconnect and message replay
+description: Authenticated sessions that disconnect briefly enter a temporary-disconnect window during which outgoing messages are buffered and delivered on reconnect instead of being dropped.
+---
+
+A dropped WebSocket connection does not necessarily mean a lost session. Pipewave gives
+authenticated sessions a reconnect window during which the session is marked
+temporarily disconnected rather than closed, and any messages sent to it are buffered.
+
+This page explains how the reconnect window is configured, what happens to buffered
+messages when the window expires, and how this differs for anonymous connections.

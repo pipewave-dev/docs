@@ -1,0 +1,12 @@
+---
+title: "Tutorial: lifecycle hooks and server push"
+description: Build a richer Pipewave integration covering OnNewRegister and OnCloseRegister lifecycle hooks, server-initiated sends, and multi-pod routing, using the 02-hooks-demo sample.
+---
+
+This tutorial walks through `go-embedded-example/02-hooks-demo`, which covers
+lifecycle hooks (`OnNewRegister`, `OnCloseRegister`), server-initiated pushes
+(`SendToUser`, `SendToAuthenticated`), a periodic broadcaster, and routing across
+multiple pods.
+
+It builds on the echo tutorial and is the right next step once you need your backend
+to push messages on its own initiative rather than only responding to client requests.

@@ -1,0 +1,8 @@
+---
+title: "Monitoring"
+description: The Monitoring interface exposes connection statistics such as active anonymous and authenticated connection counts, scoped to the local instance.
+---
+
+`pw.Monitoring()` returns an interface for observing connection and system state, such
+as the number of active anonymous connections, authenticated connections, and distinct
+users, scoped to the current instance rather than the whole deployment.

@@ -1,0 +1,11 @@
+---
+title: "Server configuration reference"
+description: pipewave-server reads the same core configuration sections as embedded mode plus a container-only SERVER section covering the admin listener and API keys.
+---
+
+`pipewave-server` shares its core configuration format with embedded mode — database,
+pubsub, and worker pool settings all use the same keys — and adds one section specific
+to running as a standalone container.
+
+This page documents that container-only `SERVER` configuration section, including the
+admin listener address and API key setup, plus how to layer multiple config files.

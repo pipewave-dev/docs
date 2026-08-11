@@ -1,0 +1,9 @@
+---
+title: "SendToUserWithAck"
+description: SendToUserWithAck sends a message to all of a user's sessions and resolves as acknowledged as soon as any single session confirms receipt.
+---
+
+`SendToUserWithAck` sends to every active session of a user and waits for
+acknowledgment, returning as soon as any one of the user's sessions responds. Use it
+when a user may have multiple tabs or devices open but confirmation from just one is
+sufficient.

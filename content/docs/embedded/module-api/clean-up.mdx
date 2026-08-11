@@ -1,0 +1,8 @@
+---
+title: "CleanUp"
+description: CleanUp clears expired connection and pending-message state, intended for explicit maintenance flows or admin tooling rather than as a substitute for TTL configuration.
+---
+
+`CleanUp` removes expired connection records and buffered pending messages that have
+outlived their retention window. It is intended for maintenance jobs or admin tooling,
+not as a replacement for the TTL settings your repositories already enforce.

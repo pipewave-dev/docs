@@ -1,0 +1,13 @@
+---
+title: "@pipewave/vue"
+description: "@pipewave/vue provides a Vue 3 plugin and a set of composables mirroring the React hooks, with reactive refs in place of plain return values."
+---
+
+`@pipewave/vue` is the Vue adapter for the Pipewave client SDK. Unlike React's
+component-level provider, Vue wires Pipewave in once as an app plugin, and composables
+mirror the same names as the React hooks while returning reactive refs instead of
+plain values.
+
+Every composable connects when its component mounts and disconnects when it unmounts,
+with the underlying connection reference-counted so multiple composables never open
+duplicate connections.

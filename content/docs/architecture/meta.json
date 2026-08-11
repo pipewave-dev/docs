@@ -1,0 +1,11 @@
+{
+  "title": "Architecture",
+  "pages": [
+    "overview",
+    "connection-lifecycle",
+    "scaling",
+    "long-polling-fallback",
+    "reconnect-replay",
+    "adapters"
+  ]
+}

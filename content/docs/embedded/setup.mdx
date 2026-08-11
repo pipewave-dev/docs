@@ -1,0 +1,12 @@
+---
+title: "Setup: NewPipewave and configuration wiring"
+description: Wire Pipewave into a Go backend by constructing a Pipewave instance with NewPipewave, supplying a ConfigStore, and mounting its handler onto your existing http.ServeMux.
+---
+
+Setting up embedded mode means constructing a Pipewave instance, giving it a
+configuration source, and registering the callbacks it needs before it can accept
+connections.
+
+This page covers the `NewPipewave` constructor, the `ConfigStore` options for loading
+configuration from YAML or a Go struct, and mounting `pw.Mux()` alongside your other
+routes.

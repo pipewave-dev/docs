@@ -1,0 +1,13 @@
+---
+title: Core concepts
+description: Pipewave addresses users rather than connections, so a single user with multiple open tabs or devices receives every message on all of their active sessions automatically.
+---
+
+Before working with any API, it helps to understand three ideas that shape everything
+else in Pipewave: users versus connections, the session lifecycle, and how messages are
+typed.
+
+A **user** may have several simultaneous **sessions** (one per tab, device, or
+reconnect attempt). Pipewave tracks sessions independently of the underlying transport,
+so messages sent "to a user" fan out to every session that user currently holds, and a
+session that briefly disconnects can resume without losing buffered messages.

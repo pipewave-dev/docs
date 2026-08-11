@@ -1,0 +1,4 @@
+{
+  "title": "Getting Started",
+  "pages": ["quickstart-embedded", "quickstart-server", "concepts"]
+}

@@ -1,0 +1,12 @@
+---
+title: Storage and pubsub adapters
+description: Pipewave persists session and message state through pluggable adapters, with built-in support for PostgreSQL and DynamoDB storage and pubsub or queue-backed cross-instance messaging.
+---
+
+Pipewave does not hard-code a single database or message bus. Session records,
+pending-message buffers, and cross-instance coordination all go through adapter
+interfaces, so you choose the backing infrastructure that fits your deployment.
+
+This page lists the adapters shipped with `go-pkg` today — including PostgreSQL and
+DynamoDB for storage, and pubsub/queue/cache adapters for cross-instance coordination —
+and what implementing a custom adapter involves.

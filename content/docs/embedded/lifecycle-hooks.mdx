@@ -1,0 +1,11 @@
+---
+title: "Lifecycle and error hooks"
+description: Four optional hooks — OnNewConnection, OnCloseConnection, OnReadError, and OnWriteError — let your application observe connections opening and closing and transport-level failures.
+---
+
+Beyond the required `InspectToken` and `HandleMessage` callbacks, Pipewave exposes four
+optional hooks on `types.Fns` for observing connection lifecycle events and transport
+errors without interfering with message handling.
+
+This page documents each hook's signature and typical uses, such as logging,
+metrics, and cleaning up per-connection application state.

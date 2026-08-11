@@ -1,0 +1,8 @@
+---
+title: "SendToSessionWithAck"
+description: SendToSessionWithAck sends a message to a specific session and blocks until the client acknowledges it or a timeout elapses, useful for confirming delivery of critical updates.
+---
+
+`SendToSessionWithAck` sends to one specific session and waits for the client to
+acknowledge receipt within a timeout you supply, returning whether the acknowledgment
+arrived in time. Use it when you need delivery confirmation rather than a fire-and-forget send.

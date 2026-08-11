@@ -1,0 +1,12 @@
+---
+title: "Deploying pipewave-server"
+description: pipewave-server ships as a multi-stage container image and is deployable behind a load balancer without sticky sessions, given persisted session state and a shared database.
+---
+
+`pipewave-server` builds as a container image intended for standard container
+orchestration. This page covers building and running the image, mounting
+configuration correctly, and the deployment topologies that work with Pipewave's
+persisted session model.
+
+It also calls out common deployment pitfalls, such as configuration files needing to
+be mounted at the same path for every loader that reads them.

@@ -1,0 +1,11 @@
+---
+title: "Pubsub: message schema and semantics"
+description: pipewave-server can publish and consume events over a configured pubsub backend for deployments that prefer asynchronous messaging to synchronous webhook callbacks.
+---
+
+As an alternative to synchronous HTTP webhooks, server mode can integrate with your
+backend over pubsub, publishing events to a topic your services subscribe to instead
+of requiring a reachable HTTP endpoint.
+
+This page documents the pubsub message envelope, supported backends, and how pubsub
+delivery compares to the webhook callback model.

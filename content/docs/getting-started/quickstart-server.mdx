@@ -1,0 +1,11 @@
+---
+title: "Quickstart: server mode"
+description: Run pipewave-server as a standalone container, connect your backend over signed webhooks and the REST admin API, and point client SDKs at it without writing any Go.
+---
+
+This quickstart gets `pipewave-server` running as its own container, for teams whose
+backend is not written in Go or who want to scale the messaging layer independently
+from their application servers.
+
+You will start the container alongside Valkey and PostgreSQL, register a webhook
+receiver on your backend, and verify a client can connect and exchange messages.
