@@ -1,7 +1,5 @@
 // Commands verified verbatim against
-// ../pipewave-example/go-embedded-example/01-echo/README.md. The Verdaccio
-// note is preserved because omitting it would make the frontend command
-// silently fail for anyone who deletes the shipped .npmrc.
+// ../pipewave-example/go-embedded-example/01-echo/README.md.
 export default function Quickstart() {
   return (
     <section className="mx-auto max-w-5xl px-6 py-16">
@@ -28,11 +26,6 @@ pnpm dev`}</code>
           </pre>
         </div>
       </div>
-      <p className="mx-auto mt-6 max-w-2xl text-center text-sm text-fd-muted-foreground">
-        The @pipewave/* packages are published to an internal Verdaccio registry.
-        Each frontend ships a .npmrc pointing @pipewave at it — keep that file, or
-        pnpm will look the packages up on npmjs.org and fail.
-      </p>
     </section>
   );
 }

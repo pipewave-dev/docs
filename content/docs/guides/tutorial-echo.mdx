@@ -86,10 +86,6 @@ encoding.
    pnpm dev
    ```
 
-   Each frontend ships a `.npmrc` pointing the `@pipewave` scope at the internal
-   Verdaccio registry — keep that file, or `pnpm` will look the packages up on
-   npmjs.org and fail.
-
 3. Open the frontend in your browser and send a message. **Verifiable result:** the
    UI shows an `ECHO_RES` reply containing your original text and a server-side
    timestamp, confirming the round trip through `InspectToken` and `HandleMessage`

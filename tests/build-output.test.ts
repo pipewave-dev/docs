@@ -157,6 +157,34 @@ describe('static export', () => {
     expect(broken, `broken links:\n${broken.join('\n')}`).toEqual([]);
   });
 
+  it('ships no react-grab / dev-tooling script in the exported site', () => {
+    // react-grab is loaded in src/app/layout.tsx behind
+    // `process.env.NODE_ENV === 'development'`, so the production build should
+    // eliminate the branch entirely. This asserts the elimination actually
+    // happened rather than trusting it: a future edit that drops the guard, or
+    // a Next change to how the branch is compiled, would silently start
+    // serving unreviewed third-party JS to every docs reader. Failing here is
+    // the point.
+    //
+    // Every emitted file is swept, not just HTML — an un-eliminated <Script>
+    // can surface as a URL string inside a JS chunk under out/_next as well as
+    // in prerendered markup.
+    const allFiles = readdirSync(OUT, { withFileTypes: true, recursive: true })
+      .filter((e) => e.isFile())
+      .map((e) => join(e.parentPath, e.name));
+    expect(allFiles.length).toBeGreaterThan(0);
+
+    const forbidden = [/react-grab/i, /unpkg\.com/i];
+    const offenders: string[] = [];
+    for (const file of allFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const pattern of forbidden) {
+        if (pattern.test(content)) offenders.push(`${file} matches ${pattern}`);
+      }
+    }
+    expect(offenders, `dev-only tooling leaked into ${OUT}:\n${offenders.join('\n')}`).toEqual([]);
+  });
+
   it('contains no forbidden benchmark claims', () => {
     const forbidden = [/\b20[–-]50%\s*smaller/i, /near[- ]zero memory/i];
     for (const file of htmlFiles()) {

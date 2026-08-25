@@ -4,7 +4,7 @@ import type { Metadata } from 'next';
 import { source } from '@/lib/source';
 import { buildMetadata, canonicalUrl } from '@/lib/metadata';
 import { techArticleLd, breadcrumbLd } from '@/lib/structured-data';
-import CopyMarkdown from '@/components/copy-markdown';
+import { getMDXComponents } from '@/mdx-components';
 
 // JSON.stringify does not escape `<`, so a title/description containing a
 // literal `</script>` could prematurely close this script tag when embedded
@@ -42,11 +42,8 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
       />
       <DocsTitle>{page.data.title}</DocsTitle>
       <DocsDescription>{page.data.description}</DocsDescription>
-      {page.slugs.length > 0 && (
-        <CopyMarkdown url={`/llms-mdx/${page.slugs.join('/')}`} />
-      )}
       <DocsBody>
-        <MDX />
+        <MDX components={getMDXComponents()} />
       </DocsBody>
     </DocsPage>
   );

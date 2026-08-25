@@ -17,7 +17,7 @@ const TOUCH_POINTS = [
   },
   {
     title: 'Client SDKs',
-    body: 'React, Vue, and vanilla JS/TS packages connect from the browser; a Flutter core package covers mobile.',
+    body: 'React, Vue, and vanilla JS/TS packages connect from the browser, all backed by the same protocol.',
   },
 ];
 

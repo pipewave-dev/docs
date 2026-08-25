@@ -1,17 +1,7 @@
 // Bullets below are drawn only from verified repository facts (directory
-// listings of ../pipewave-gopkg/provider, ../pipewave-js-sdk/packages, and
-// ../flutter_sdk/packages, plus the go-embedded-example README). No
-// limitation here is invented, and the Verdaccio-only npm distribution is
-// listed first as the most material one for a prospective adopter.
+// listings of ../pipewave-gopkg/provider and ../pipewave-js-sdk/packages,
+// plus the go-embedded-example README). No limitation here is invented.
 const TRADE_OFFS = [
-  {
-    title: 'JS/TS packages are not on public npm yet',
-    body: 'The @pipewave/* packages (core, react, vanilla, vue) are published to an internal Verdaccio registry, not npmjs.org. Each example ships a .npmrc pointing @pipewave at that registry — you need access to it to install the packages today.',
-  },
-  {
-    title: 'Flutter support is core + debugger only',
-    body: 'The Flutter SDK currently ships pipewave_core and pipewave_debugger. There is no framework-specific package of hooks or widgets yet, unlike the React and Vue packages on the web side.',
-  },
   {
     title: 'Embedded mode requires a Go backend',
     body: 'Embedding Pipewave in-process only makes sense if your backend is written in Go. Services in other languages must run Pipewave in server mode instead, integrating over HTTP webhooks or pubsub.',

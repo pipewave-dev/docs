@@ -19,4 +19,28 @@ export const docs = defineDocs({
   },
 });
 
-export default defineConfig();
+export default defineConfig({
+  mdxOptions: {
+    // Shiki (bundled with fumadocs-core) already runs by default via its
+    // `rehypeCode` plugin. Only the themes are overridden here: `vitesse-light`
+    // / `vitesse-dark` give code noticeably more tonal contrast between
+    // keywords, strings, types and comments than the stock `github-*` pair,
+    // while staying legible in both colour schemes.
+    //
+    // `defaultColor: false` is required — it makes Shiki emit the
+    // `--shiki-light` / `--shiki-dark` CSS variables that fumadocs-ui's
+    // stylesheet switches between, instead of baking one theme's colours into
+    // inline styles. Dropping it breaks dark mode.
+    //
+    // Only `themes` is set so fumadocs' own default transformers (language
+    // icon, code tabs, and the `[!code highlight]` / `[!code ++]` notation
+    // family) stay enabled.
+    rehypeCodeOptions: {
+      themes: {
+        light: 'vitesse-light',
+        dark: 'vitesse-dark',
+      },
+      defaultColor: false,
+    },
+  },
+});
