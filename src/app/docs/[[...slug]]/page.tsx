@@ -42,7 +42,9 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
       />
       <DocsTitle>{page.data.title}</DocsTitle>
       <DocsDescription>{page.data.description}</DocsDescription>
-      <CopyMarkdown url={`${page.url}/llms.mdx`} />
+      {page.slugs.length > 0 && (
+        <CopyMarkdown url={`/llms-mdx/${page.slugs.join('/')}`} />
+      )}
       <DocsBody>
         <MDX />
       </DocsBody>
