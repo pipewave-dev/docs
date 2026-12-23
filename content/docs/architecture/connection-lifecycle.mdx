@@ -1,74 +1,158 @@
 ---
 title: Connection lifecycle
-description: A Pipewave connection moves through token issuance, handshake, an active connected state with heartbeats, and a close or temporary-disconnect transition, each with defined callbacks.
+description: How a client connects over WebSocket or long polling, how Pipewave detects a dead connection, what closes a session, and how server states relate to the SDK's WsStatus.
 ---
 
-Every client connection passes through the same lifecycle regardless of transport:
-a short-lived token is issued, the client opens a WebSocket or long-polling session,
-Pipewave validates the token via your `InspectToken` callback, and the connection
-becomes active.
+A client first exchanges its access token for a single-use connection token, then opens a
+WebSocket with it. Pipewave records the session, delivers anything that was buffered, and
+keeps checking that the connection is alive. When the connection drops, a signed-in session
+stays resumable for a short time instead of disappearing.
 
-This page walks through each stage — handshake, heartbeat, and close — and the hooks
-your application can observe at each transition.
+## Connect sequence
 
-## Session status
+<Mermaid chart={`
+sequenceDiagram
+    participant C as Client
+    participant P as Pipewave
+    participant B as Your callbacks
+    participant V as Valkey
+    participant DB as PostgreSQL
+    C->>P: POST /issue-tmp-token with Authorization and X-Pipewave-ID
+    P->>B: InspectToken
+    B-->>P: user ID, anonymous flag, metadata
+    P->>V: store connection token for 10 s
+    P-->>C: connToken
+    C->>P: GET /gw?tk=connToken, upgrade to WebSocket
+    P->>V: read and delete token
+    P-->>C: 101 Switching Protocols
+    P->>B: OnNewConnection
+    P->>DB: save session, status connected
+    P->>DB: load and delete buffered messages
+    P-->>C: buffered messages, then live messages
+`} />
 
-Internally, a session's `WsStatus` is one of three values (`core/domain/value-object/ws/ws_status.go`):
+- **The access token is checked when the connection token is issued**, not at the upgrade.
+  An open WebSocket is not checked again when the access token expires. To end it, call
+  [`DisconnectUser`](/docs/embedded/module-api/disconnect-user/).
+- **`OnNewConnection` and Pipewave's own registration run in no fixed order**, so do not send
+  to the new session from inside that callback.
+- **A rejected WebSocket is closed after the upgrade.** The client sees `101` and then a
+  closed socket, with no status code or reason. This applies when `OnNewConnection` returns
+  an error and when the container is at `ACTIVE_CONNECTION.MAX_CONNECTIONS`.
 
-| Status | String value | Meaning |
+With long polling, the first `POST /lp` creates the session. `InspectToken` then runs on
+every poll and every send. See
+[Long-polling fallback](/docs/architecture/long-polling-fallback/).
+
+## Session identity
+
+| Client | User ID | Instance ID |
 |---|---|---|
-| `WsStatusConnected` | `connected` | The session is actively attached to a transport on some container. |
-| `WsStatusTempDisconnected` | `temp_disconnected` | The transport dropped; the session is inside its reconnect window. |
-| `WsStatusTransferring` | `transferring` | The owning container is shutting down; ownership (`HolderID`) has been cleared so any container can claim the reconnect. |
+| Signed in | Returned by `InspectToken` | Chosen by the client, sent as `X-Pipewave-ID` |
+| Anonymous | Empty | Issued and signed by the server in the `/issue-tmp-token` response. Valid for 6 hours |
 
-A session's active-connection record (`core/domain/entities/ActiveConnection.go`) also tracks `InstanceID`, `HolderID` (the container currently responsible for it), and `ConnectionType` (`WsConnGobwas` for WebSocket or `WsConnLongPolling`).
+The SDK creates a random instance ID for each page load. A reload is therefore a new
+session, and messages buffered for the old one do not follow it. To resume after a reload,
+return a stored ID from
+[`getInstanceID`](/docs/sdk/core/). Keep it in `sessionStorage`, not
+`localStorage`: two tabs that share an ID keep replacing each other's connection.
 
-## 1. Token issuance and handshake
+## Server-side session states
 
-The client requests a short-lived connection token (`POST /issue-tmp-token`), then opens the transport (`GET /gw` for WebSocket) passing that token. Pipewave calls your `InspectToken` callback to resolve the token to a user identity (or an anonymous session) before the connection is admitted.
+The server keeps one of three states per session. You see them in
+[`GetUserSessions`](/docs/embedded/module-api/get-user-sessions/) and in the REST API.
 
-## 2. Active / connected
+<Mermaid chart={`
+stateDiagram-v2
+    [*] --> connected: connection accepted
+    connected --> temp_disconnected: connection lost, signed-in user
+    connected --> transferring: container shuts down
+    connected --> [*]: connection lost, anonymous user
+    temp_disconnected --> connected: client reconnects
+    transferring --> connected: client reconnects to any container
+    temp_disconnected --> [*]: reconnect window ends
+`} />
 
-Once admitted, the session is recorded with `Status = connected` and a `HolderID` equal to the container that accepted it (`ActiveConnStore.AddConnection`). From here:
+| State | Meaning | Holder ID |
+|---|---|---|
+| `connected` | A container has an open connection | That container |
+| `temp_disconnected` | The connection is gone and the client may come back | The last container, which still accepts messages to buffer |
+| `transferring` | The container shut down cleanly | Empty, so any container can take over |
 
-- messages the client sends are routed to your `HandleMessage` callback
-- messages your backend sends via `SendToUser`/`SendToSession` are delivered directly if this container is the holder, or routed to the holder container otherwise
-- `UpdateHeartBeat` refreshes the connection's liveness timestamp
+A `transferring` session has no timer. If its client never returns, the row stays until
+[`CleanUp`](/docs/embedded/module-api/clean-up/) removes it.
 
-## 3. Liveness: ping/pong
+## These are not the SDK's states
 
-Pipewave performs server-driven liveness checks independent of any application-level heartbeat message you define:
+The Go package and the SDK both have a type called `WsStatus`, with different values. The
+server describes a session. The SDK describes one tab's view of its own connection, and
+neither side sends its state to the other.
 
-- the server periodically sweeps idle connections
-- if a transport has been idle longer than `PING_CHECKER.PING_IDLE_AFTER`, Pipewave sends a ping
-- if no pong arrives before `PING_CHECKER.PONG_TIMEOUT`, the connection is closed and the standard close/disconnect path runs
+| What happened | Server: `voWs.WsStatus` | Client: `WsStatus` in the SDK |
+|---|---|---|
+| Connected | `connected` | `READY` |
+| Connection lost, client is retrying | `temp_disconnected` | `NOT_READY` |
+| Client gave up retrying | `temp_disconnected`, then removed | `SUSPEND` |
+| Container is restarting | `transferring` | `NOT_READY`, then `READY` on another container |
+| Network died silently, not yet detected | `connected` | `READY` |
 
-## 4. Temporary disconnect
+[Errors and reconnection](/docs/sdk/errors-and-reconnection/) covers the client states.
 
-When an authenticated session's transport drops (network blip, tab backgrounded, etc.) without a graceful close, the session transitions to `temp_disconnected` rather than being torn down immediately. See [Reconnect and message replay](/docs/architecture/reconnect-replay/) for exactly how buffering and the reconnect window work during this state.
+## Detecting dead connections
 
-## 5. Transferring (graceful shutdown)
+Two independent mechanisms run on a WebSocket.
 
-When a container shuts down, `pw.Shutdown()` runs this sequence for every authenticated connection it holds (`core/service/websocket/mediator/service/3.shutdown.go`):
+| | WebSocket ping | Pipewave heartbeat |
+|---|---|---|
+| Sent by | Server | Client, every 30 seconds in the SDK |
+| Answers | Is this socket alive? | Is this session still online? |
+| Effect | Closes a socket that does not answer | Updates the session's last heartbeat in the database, at most once per 10 seconds |
+| Settings | `PING_CHECKER.PING_IDLE_AFTER` (20 s), `PING_CHECKER.PONG_TIMEOUT` (3 s) | `heartbeatInterval` in the SDK, `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` (60 s) on the server |
 
-1. mark the delivery layer as shutting down, so `onClose` skips redundant DB writes
-2. cancel any goroutines blocked waiting on ACKs
-3. close anonymous connections immediately — they carry no session state to preserve
-4. for each authenticated connection: atomically set `Status = transferring` and clear `HolderID` (`UpdateStatusTransferring`), then register the session in the message hub so sends buffer during the handoff
-5. close all authenticated connections last, so that if the DB update in step 4 is slow, the socket stays open long enough to receive and buffer messages until the record is committed
+The server looks at its connections every 10 seconds. It pings those that have been quiet
+for 20 seconds and closes them on a later pass if no answer came. With the default settings,
+a connection that dies without a TCP close is therefore noticed 30 to 40 seconds after the
+last frame from the client. Until then messages are written to a socket nobody reads. See
+[silent drops](/docs/architecture/delivery-guarantees/#known-gaps).
 
-Because `HolderID` is cleared, any container — not just the one that was shutting down — can accept the reconnect and claim the session.
+The last heartbeat decides whether a session counts as online. `CheckOnline`, routing
+between containers, buffering and the push fallback all ignore a session whose last
+heartbeat is older than `HEARTBEAT_CUTOFF`. Keep the client's heartbeat interval well below
+it. Two consequences:
 
-## Connection interfaces
+- After a disconnect, `CheckOnline` keeps returning `true` until the cutoff passes.
+- A long-polling session in the SDK sends no heartbeats, so it stops counting as online one
+  cutoff after it connected, even while it is polling. See
+  [Long-polling fallback](/docs/architecture/long-polling-fallback/#limits-of-long-polling).
 
-Transports implement a small set of interfaces (`core/service/websocket/2.connection_type.go`):
+## What closes a connection
 
-- `WebsocketConn` — the baseline: `Auth()`, `Send()`, `CoreType()`, `Close()`, `Ping()`
-- `CloseWithReasonConn` — adds `CloseWithReason(code, reason)` for transports with a real close handshake (the gobwas WebSocket server implements this; long polling does not, so callers type-assert and fall back to `Close()`)
-- `DrainableConn` — adds `BeginDrain()` / `SendDirect()` / `EndDrain()`, used to lock out concurrent sends while buffered messages are replayed in order during a reconnect
+| Cause | WebSocket client sees | Session afterwards |
+|---|---|---|
+| Client closes, or the network fails | Its own close event | `temp_disconnected` |
+| No answer to a ping | Connection closed, no close frame | `temp_disconnected` |
+| Frame over 1 MiB, or a fragmented message | Close code `1002` with a reason | `temp_disconnected` |
+| Wrong [wire version](/docs/reference/wire-protocol/#versioning) | Close code `1002`, `wire protocol version mismatch` | `temp_disconnected` |
+| `DisconnectSession` or `DisconnectUser` | Connection closed, no close frame | `temp_disconnected` |
+| Second connection with the same user and instance ID | Connection closed, no close frame | Owned by the new connection |
+| `Shutdown()` | Connection closed, no close frame | `transferring` |
+| No long poll for 5 seconds | Next `/lp` starts a new session | `temp_disconnected` |
 
-## Related pages
+Anonymous sessions are always removed at once. A client that was closed by
+`DisconnectSession` reconnects by itself like after any other drop, so revoke its access
+token first if it must stay out.
 
-- [Reconnect and message replay](/docs/architecture/reconnect-replay/) — what happens to buffered messages during `temp_disconnected` and `transferring`
-- [Long-polling fallback](/docs/architecture/long-polling-fallback/) — how the long-polling transport participates in this same lifecycle
-- [Scaling Pipewave horizontally](/docs/architecture/scaling/) — how `HolderID` and the connection store enable cross-container routing
+## Callbacks
+
+| Moment | Callback | Notes |
+|---|---|---|
+| Token issue, every long poll and send | `InspectToken` | An error rejects the request with `401` |
+| New session, both transports | `OnNewConnection` | An error rejects the connection. A long-polling client can still get in on its next poll, so enforce bans in `InspectToken` |
+| WebSocket closed | `OnCloseConnection` | Not called for long polling. In embedded mode use [`OnCloseRegister`](/docs/embedded/module-api/on-close-register/), which covers both |
+
+## Related
+
+- [Reconnect and replay](/docs/architecture/reconnect-replay/)
+- [Lifecycle hooks](/docs/embedded/lifecycle-hooks/) and [Webhooks](/docs/server/webhook/)
+- [Wire protocol](/docs/reference/wire-protocol/) for every status code of the connect
+  requests

@@ -1,12 +1,99 @@
 ---
 title: Embedded mode
-description: Embedded mode runs Pipewave as a Go library inside your own backend process, so authentication and message handling are direct in-process function calls with no network hop.
+description: Embedded mode runs Pipewave as a Go library inside your backend. Learn which parts you write, how to mount it on your HTTP server, and what you operate yourself.
 ---
 
-In embedded mode, your Go application imports `github.com/pipewave-dev/go-pkg` and
-mounts Pipewave's HTTP handler directly onto its own `http.ServeMux`. There is no
-separate Pipewave process to deploy, and no network call between your business logic
-and the connection layer.
+In embedded mode, Pipewave is a Go module in your own program. You mount its HTTP handler on
+your server and give it a few functions. It calls them to check tokens and handle messages,
+and you call its methods to send. There is no separate service to deploy and no HTTP call
+between Pipewave and your code.
 
-This mode is the right fit when your backend is already written in Go and you want the
-lowest possible latency between a message arriving and your code handling it.
+<Mermaid chart={`graph LR
+  B[Browsers] -- "WebSocket or long polling" --> LB[Proxy with TLS]
+  LB --> M
+  subgraph G [Your Go program]
+    M[Pipewave] -- "InspectToken, HandleMessage" --> H[Your code]
+    H -- "SendToUser" --> M
+  end
+  M --> D[(PostgreSQL)]
+  M --> V[(Valkey)]`} />
+
+It fits when your backend is already in Go. If it is not, or if connections should survive
+deploys of your backend, use [server mode](/docs/modes/server-mode/).
+
+## The parts you write
+
+| Part | Required | What it does |
+|---|---|---|
+| Configuration | Yes | A Go struct or YAML files. See [Configuration](/docs/embedded/configuration/) |
+| Three adapter factories | Yes | Select PostgreSQL and Valkey. See [Setup](/docs/embedded/setup/) |
+| `InspectToken` | Yes | Turns a token into a user ID. See [InspectToken](/docs/embedded/inspect-token/) |
+| `HandleMessage` | Yes | Receives client messages and may reply. See [HandleMessage](/docs/embedded/handle-message/) |
+| Connection hooks | No | Refuse connections, react to disconnects. See [Lifecycle hooks](/docs/embedded/lifecycle-hooks/) |
+
+Pipewave does not check at startup that `InspectToken` and `HandleMessage` are set. If one is
+missing, the first request that needs it panics.
+
+## Mount it on your server
+
+`pw.Mux()` is a normal `http.ServeMux`. Put it under a path next to your own routes, and
+strip that path:
+
+```go
+mux := http.NewServeMux()
+mux.Handle("/pipewave/", http.StripPrefix("/pipewave", pw.Mux()))
+mux.HandleFunc("GET /api/orders", listOrders)
+```
+
+Clients then use `api.example.com/pipewave` as `backendEndpoint`. With another router, make
+sure that it passes `GET`, `POST`, `DELETE` and `OPTIONS` requests through, and that no
+middleware wraps the response writer in a way that hides `http.Hijacker`. WebSocket needs it.
+
+The [quickstart](/docs/getting-started/quickstart-embedded/) has a complete program.
+
+## Send from anywhere in your program
+
+Keep the value returned by `pipewave.New` and use it in your handlers, jobs and consumers:
+
+```go
+if aErr := pw.Services().SendToUser(ctx, "alice", "ORDER_UPDATE", payload); aErr != nil {
+	return aErr
+}
+```
+
+This works from every replica of your program. Pipewave finds the replica that holds each of
+the user's sessions. A `nil` error means the message was accepted, not that it arrived. See
+[Delivery guarantees](/docs/architecture/delivery-guarantees/).
+
+## What you operate
+
+Pipewave shares a process with your application, so some tasks are yours:
+
+- **TLS.** End it at a proxy or load balancer. WebSocket does not work with
+  `ListenAndServeTLS`, because Pipewave needs the raw TCP connection.
+- **Shutdown.** Stop your HTTP server, then call
+  [`pw.Shutdown()`](/docs/embedded/module-api/shutdown/), so that sessions move to another
+  replica.
+- **Deploys.** Each deploy of your program reconnects its clients.
+- **Valkey outages.** The third time Pipewave loses its Valkey subscription, or fails to
+  restore it, since the process started, it sends `SIGTERM` to its own process, which is your
+  application. Run it under a supervisor that starts it again.
+- **Metrics.** With `METRICS.ENABLED`, start the listener yourself: `go pw.ServeMetrics()`.
+- **Cleanup.** Schedule [`CleanUp`](/docs/embedded/module-api/clean-up/). Nothing runs it for
+  you.
+- **File descriptors.** Each WebSocket uses one. Raise the limit of the process to match the
+  number of connections you expect.
+
+## Several replicas
+
+Run as many replicas as you like against the same PostgreSQL and Valkey. WebSocket clients can
+reach any of them. Long-polling clients need
+[sticky sessions](/docs/guides/sticky-sessions/). Use the same `ANONYMOUS_INSTANCE.SECRET`
+and `INFO.ENV` everywhere, and see [Scaling](/docs/architecture/scaling/) for the rest.
+
+## Next
+
+- [Quickstart: embedded mode](/docs/getting-started/quickstart-embedded/)
+- [Setup](/docs/embedded/setup/) and [Configuration](/docs/embedded/configuration/)
+- [Echo example](/docs/examples/echo/)
+- [Compare both modes](/docs/modes/choosing-a-mode/)

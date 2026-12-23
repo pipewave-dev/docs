@@ -1,4 +1,4 @@
 {
   "title": "Reference",
-  "pages": ["wire-protocol", "error-codes", "message-types"]
+  "pages": ["wire-protocol", "message-types", "error-codes", "compatibility"]
 }

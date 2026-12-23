@@ -1,0 +1,114 @@
+---
+title: "HTTP API reference"
+description: Every HTTP endpoint of pipewave-server, with authentication, request fields, status codes and examples for both the admin listener and the client listener.
+---
+
+`pipewave-server` opens two HTTP listeners. Your backend calls the admin listener.
+Browsers and mobile apps connect to the client listener.
+
+| Listener | Default address | Called by | Credential |
+| --- | --- | --- | --- |
+| Admin | `http://localhost:8081` | Your backend | An API key from `SERVER.API_KEYS` |
+| Client | `http://localhost:8080` | Client SDKs | The end user's token |
+
+<Callout type="warn" title="Keep the admin listener private">
+  An API key can message and disconnect every user. Do not expose the admin port to the internet.
+</Callout>
+
+## Authentication
+
+Both listeners read the `Authorization` header.
+
+- **Admin listener**: `Bearer <api-key>`, with exactly this capitalization. Every endpoint needs it, except
+  [`GET /healthz`](/docs/server/api/get-health/).
+- **Client listener**: the end user's token. With `AUTH.MODE: webhook` Pipewave passes the header to your
+  [webhook](/docs/server/webhook/), with `jwt` it verifies the token itself.
+  [`GET /gw`](/docs/server/api/open-websocket/) is the exception: it takes the single-use token from
+  [`POST /issue-tmp-token`](/docs/server/api/issue-tmp-token/) in the query string.
+
+## Errors
+
+Admin and device endpoints return errors as JSON:
+
+```json
+{ "error": { "code": "ErrInvalidInput", "message": "user_id and msg_type are required" } }
+```
+
+`code` is stable, see [Error codes](/docs/reference/error-codes/). `message` is for humans.
+The `404` of [the webhook public key](/docs/server/api/get-webhook-public-key/) is the exception: its
+`error` is a plain string.
+
+Transport endpoints return plain text, and so does the server for an unknown path (`404`) or an
+unsupported method (`405`). Each endpoint page lists the format of every status code.
+
+Admin request bodies are decoded strictly: an unknown field is rejected with `400`, so a misspelled
+name fails instead of being ignored.
+
+## Admin listener
+
+### Messages
+
+Send messages from your backend to connected users.
+
+| Endpoint | Request |
+| --- | --- |
+| [Send to a user](/docs/server/api/send-to-user/) | `POST /api/v1/messages/user` |
+| [Send to a session](/docs/server/api/send-to-session/) | `POST /api/v1/messages/session` |
+| [Send to many users](/docs/server/api/send-to-users/) | `POST /api/v1/messages/users` |
+| [Broadcast](/docs/server/api/broadcast/) | `POST /api/v1/messages/broadcast` |
+
+### Sessions
+
+List and close connections.
+
+| Endpoint | Request |
+| --- | --- |
+| [List a user's sessions](/docs/server/api/list-user-sessions/) | `GET /api/v1/sessions/{user_id}` |
+| [Disconnect a user](/docs/server/api/disconnect-user/) | `DELETE /api/v1/sessions/{user_id}` |
+| [Disconnect a session](/docs/server/api/disconnect-session/) | `DELETE /api/v1/sessions/{user_id}/{instance_id}` |
+
+### Presence
+
+Check whether users are connected.
+
+| Endpoint | Request |
+| --- | --- |
+| [Check a user's presence](/docs/server/api/check-presence/) | `GET /api/v1/presence/{user_id}` |
+| [Check many users' presence](/docs/server/api/check-presence-batch/) | `POST /api/v1/presence/batch` |
+
+### Operations
+
+Health, monitoring, cleanup and the webhook public key.
+
+| Endpoint | Request |
+| --- | --- |
+| [Health check](/docs/server/api/get-health/) | `GET /healthz` |
+| [Get connection counts](/docs/server/api/get-connection-stats/) | `GET /api/v1/monitoring/connections` |
+| [Get worker pool stats](/docs/server/api/get-worker-pool-stats/) | `GET /api/v1/monitoring/worker-pool` |
+| [Run cleanup](/docs/server/api/run-cleanup/) | `POST /api/v1/maintenance/cleanup` |
+| [Get the webhook public key](/docs/server/api/get-webhook-public-key/) | `GET /api/v1/webhook/public-key` |
+
+## Client listener
+
+The client SDKs call these endpoints for you. Use this section to write a client in another language or
+to configure a proxy.
+
+### Devices
+
+Register push tokens from the client app.
+
+| Endpoint | Request |
+| --- | --- |
+| [Register a device](/docs/server/api/register-device/) | `POST /api/v1/devices` |
+| [Unregister a device](/docs/server/api/unregister-device/) | `DELETE /api/v1/devices/{token}` |
+
+### Transport
+
+Token exchange, WebSocket and long polling, used by the client SDKs.
+
+| Endpoint | Request |
+| --- | --- |
+| [Issue a connection token](/docs/server/api/issue-tmp-token/) | `POST /issue-tmp-token` |
+| [Open a WebSocket](/docs/server/api/open-websocket/) | `GET /gw` |
+| [Receive by long polling](/docs/server/api/long-poll/) | `POST /lp` |
+| [Send by long polling](/docs/server/api/long-poll-send/) | `POST /lp-send` |

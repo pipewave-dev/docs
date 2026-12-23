@@ -1,20 +1,83 @@
 ---
 title: "SendToAnonymous"
-description: SendToAnonymous sends a message to unauthenticated connections, either broadcasting to all of them or targeting specific server instances.
+description: SendToAnonymous delivers a message to all anonymous clients, or to the anonymous sessions whose instance IDs you list. Works across instances and stores nothing.
 ---
 
-`SendToAnonymous` targets connections that have not authenticated, such as guests
-browsing before sign-in. It can broadcast to every anonymous connection or, when
-combined with an instance ID list, target only the connections held by specific
-server instances.
+`SendToAnonymous` sends a message to clients that connected without a user ID: either all of
+them, or the ones whose instance IDs you pass. It is the only way to address a single anonymous
+session.
 
-```go
-aErr := h.i.Services().SendToAnonymous(ctx, msgType, payload, isSendAll, instanceID)
+## Signature
+
+```go title="Signature"
+SendToAnonymous(ctx context.Context, msgType string, payload []byte, isSendAll bool, instanceID []string) aerror.AError
 ```
 
+## Parameters
+
 | Parameter | Type | Description |
-|-----------|------|-------------|
-| `msgType` | `string` | The message type identifier |
-| `payload` | `[]byte` | Binary payload (typically MessagePack-encoded) |
-| `isSendAll` | `bool` | `true` to broadcast to all anonymous connections |
-| `instanceID` | `[]string` | Target specific instances when `isSendAll` is `false` |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds publishing |
+| `msgType` | `string` | Message type the client listens for, 1 to 255 bytes |
+| `payload` | `[]byte` | Content of the message. **Must not be nil**: a nil payload panics |
+| `isSendAll` | `bool` | `true` sends to every anonymous client and ignores `instanceID` |
+| `instanceID` | `[]string` | With `isSendAll` false, the **client sessions** to reach, as seen in `auth.InstanceID`. These are not server instances. Leave out empty strings |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | The message was published. Delivery follows in the background |
+| `ErrUnexpectedPubsub` | It could not be published to Valkey. Nobody received it |
+
+IDs that match no connected session are ignored. With `isSendAll` false and an empty list,
+nothing is delivered.
+
+## Behaviour
+
+- Published once through Valkey, so it reaches anonymous clients on every instance.
+- Anonymous sessions are never resumed. A client that is disconnected at that moment does not get
+  the message later.
+- Pipewave issues the ID of an anonymous session, and the SDK reuses it for up to 6 hours, also
+  across reconnects.
+
+## Example
+
+```go title="visitors.go"
+package app
+
+import (
+    "context"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+// AnnounceSale reaches all visitors who are not signed in.
+func AnnounceSale(ctx context.Context, pw pipewave.ModuleDelivery, payload []byte) error {
+    if aErr := pw.Services().SendToAnonymous(ctx, "SALE_BANNER", payload, true, nil); aErr != nil {
+        return aErr
+    }
+    return nil
+}
+
+// AnswerVisitor reaches one visitor, for example the author of a support question.
+func AnswerVisitor(ctx context.Context, pw pipewave.ModuleDelivery, visitor pwTypes.WebsocketAuth, payload []byte) error {
+    aErr := pw.Services().SendToAnonymous(ctx, "SUPPORT_REPLY", payload, false, []string{visitor.InstanceID})
+    if aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+## Notes
+
+Anonymous clients cannot connect when you use the DynamoDB repository. See
+[known limits](/docs/embedded/configuration/#dynamodb).
+
+## Related
+
+- [Accept anonymous users](/docs/embedded/inspect-token/#example-anonymous-users)
+- [SendToAll](/docs/embedded/module-api/send-to-all/)
+- [Compare all send methods](/docs/embedded/setup/#which-sends-wait-for-a-reconnecting-client)

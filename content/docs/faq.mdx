@@ -1,0 +1,199 @@
+---
+title: FAQ
+description: Short answers about Pipewave, including modes, requirements, delivery, message size, browsers, scaling, push, other languages and upgrades.
+---
+
+Short answers to common questions, with links to the details. If something does not work, see
+[Troubleshooting](/docs/troubleshooting/).
+
+## Basics
+
+<Accordions>
+<Accordion title="What does Pipewave add to a plain WebSocket library?">
+
+A library gives you a socket. Pipewave adds what applications usually build around it: login for
+connections, sending by user ID across several instances, reconnects with a short buffer,
+acknowledgements, presence, a long-polling fallback, push notifications, and client SDKs for React,
+Vue and plain JavaScript. See [Concepts](/docs/getting-started/concepts/).
+
+</Accordion>
+<Accordion title="Does my backend have to be written in Go?">
+
+No. In server mode, Pipewave runs as its own process. It calls your backend through webhooks, and you
+send messages through a REST API, so any language that speaks HTTP works. Embedded mode is a Go
+package. See [Choosing a mode](/docs/modes/choosing-a-mode/).
+
+</Accordion>
+<Accordion title="Can I start with one mode and change later?">
+
+Yes. Both modes speak the same protocol, so your client code stays the same. You rewrite the backend
+part. See [Switching later](/docs/modes/choosing-a-mode/#switching-later).
+
+</Accordion>
+<Accordion title="Which services do I need to run?">
+
+PostgreSQL and Valkey, in both modes and also with a single instance. PostgreSQL holds sessions,
+buffered messages and push devices. Valkey carries messages between instances, connection tokens and
+long-polling queues. See [Compatibility](/docs/reference/compatibility/#storage) for tested versions.
+
+</Accordion>
+<Accordion title="Can I use DynamoDB instead of PostgreSQL?">
+
+Not in this release. The adapter exists, but presence and buffering do not work with it. See
+[known limits](/docs/troubleshooting/#dynamodb).
+
+</Accordion>
+</Accordions>
+
+## Messages
+
+<Accordions>
+<Accordion title="Is delivery guaranteed?">
+
+No. Messages to a connected client normally arrive once, but a network failure can lose them, and
+in rare cases a message arrives twice. Save important data in your own database, and use Pipewave to
+tell clients about it. [Delivery guarantees](/docs/architecture/delivery-guarantees/) lists every
+case.
+
+</Accordion>
+<Accordion title="Does Pipewave store message history?">
+
+No. It only buffers messages for clients that are reconnecting, for up to about one minute by
+default. Not every kind of send is buffered. See
+[Reconnect and replay](/docs/architecture/reconnect-replay/).
+
+</Accordion>
+<Accordion title="Do messages arrive in order?">
+
+Yes, when one part of your code sends to one session one message after another. Messages from
+different instances have no defined order. See
+[Order](/docs/architecture/delivery-guarantees/#order).
+
+</Accordion>
+<Accordion title="Can I send something other than JSON?">
+
+Yes. A payload is bytes, so you can use JSON, Protocol Buffers, MessagePack or plain text. The client
+and your backend must agree on the format for each message type. See
+[codecs](/docs/sdk/core/#codecs).
+
+</Accordion>
+<Accordion title="How large can a message be?">
+
+A message from a client can be up to 1 MiB, including a small header. For files, upload over HTTP and
+send a link.
+
+</Accordion>
+<Accordion title="How many messages can a client send?">
+
+By default 30 per second for each user, with bursts of up to 60, and 5 per second for each anonymous
+visitor. You can change both in [`RATE_LIMITER`](/docs/embedded/configuration/#rate_limiter).
+
+</Accordion>
+<Accordion title="Can I create rooms, channels or topics?">
+
+There is no built-in room. Keep the list of members in your database and send with
+[`SendToUsers`](/docs/embedded/module-api/send-to-users/) or the
+[REST API](/docs/server/rest-admin-api/#send-to-many-users).
+
+</Accordion>
+<Accordion title="Can clients send messages to each other directly?">
+
+No. Every message goes to your backend, which decides who receives it. This is where you check
+permissions.
+
+</Accordion>
+</Accordions>
+
+## Clients
+
+<Accordions>
+<Accordion title="Which package do I install?">
+
+`@pipewave/react` for React 17 or newer, `@pipewave/vue` for Vue 3, and `@pipewave/vanilla` for everything else. See
+[Choosing a package](/docs/sdk/choosing-a-package/).
+
+</Accordion>
+<Accordion title="What happens where WebSocket is blocked?">
+
+The SDK switches to HTTP long polling by itself. Your code stays the same, but some features have
+limits. Read [Long-polling fallback](/docs/architecture/long-polling-fallback/) before you rely on it.
+
+</Accordion>
+<Accordion title="Can I build a client in Python, Swift, Kotlin or another language?">
+
+Yes. There are no official SDKs for them, but the protocol is small and documented. The
+[custom client guide](/docs/guides/custom-client/) contains a complete Python client that you can
+translate.
+
+</Accordion>
+<Accordion title="Is a connection closed when its token expires?">
+
+No. An open WebSocket stays open, because the token is checked only while connecting. With long
+polling it is checked on every request. To end a session early, see
+[End a session](/docs/guides/authentication/#end-a-session).
+
+</Accordion>
+<Accordion title="Can visitors connect without an account?">
+
+Yes, in embedded mode and with webhooks. Your token check marks the visitor as anonymous. JWT mode
+does not support it. See
+[Anonymous visitors](/docs/guides/authentication/#anonymous-visitors).
+
+</Accordion>
+<Accordion title="Can one user connect from several tabs and devices?">
+
+Yes. Each one is a separate session, and `SendToUser` reaches all of them. Every tab needs its own
+[instance ID](/docs/guides/authentication/#tabs-and-devices-the-instance-id), which is the default.
+
+</Accordion>
+<Accordion title="Can Pipewave reach a user whose browser is closed?">
+
+Yes, with a push notification through Firebase Cloud Messaging, for a user who allowed notifications
+and has a registered device. See [Push notifications](/docs/guides/push-notifications/).
+
+</Accordion>
+</Accordions>
+
+## Running it
+
+<Accordions>
+<Accordion title="Can I run several instances?">
+
+Yes. Give them the same Valkey, database and `INFO.ENV`. You can send from any instance, and Pipewave
+finds the one that holds the connection. See [Scaling](/docs/architecture/scaling/).
+
+</Accordion>
+<Accordion title="Do I need sticky sessions?">
+
+Not for WebSocket. You need them only for long polling with several instances. See
+[Sticky sessions](/docs/guides/sticky-sessions/).
+
+</Accordion>
+<Accordion title="Do clients disconnect when I deploy?">
+
+They reconnect. In embedded mode this happens each time you deploy your application. In server mode,
+WebSocket clients stay connected while you deploy your backend, and reconnect only when you update
+Pipewave itself.
+
+</Accordion>
+<Accordion title="Can I upgrade the backend and the SDK separately?">
+
+Only between versions with the same wire protocol. This release uses version 1, and `v0.1.x` of the Go
+package and `0.0.1` of the npm packages use an older format, so upgrade both together. See
+[Compatibility and upgrades](/docs/reference/compatibility/).
+
+</Accordion>
+<Accordion title="Why does npm install an old version?">
+
+The `latest` tag on npm still points to an older build during the pre-release, and that build cannot
+talk to the current backend. Install the exact version, for example
+`npm install @pipewave/react@%SDK_VERSION%`.
+
+</Accordion>
+<Accordion title="Can I use my own database or message broker?">
+
+In embedded mode, yes: storage, queue and pub/sub are interfaces that you can implement. Server mode
+uses the built-in ones. See [Adapters](/docs/architecture/adapters/#writing-your-own-adapter).
+
+</Accordion>
+</Accordions>

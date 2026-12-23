@@ -1,132 +1,155 @@
 ---
-title: "Error code reference"
-description: Reference for the error codes returned by Pipewave's Go API, admin REST API, and webhook error envelope, with the condition that triggers each one.
+title: Error code reference
+description: Every error Pipewave returns, with its cause and fix, for the Go API, the REST admin and device APIs, client connections, message frames and webhook callbacks.
 ---
 
-Pipewave surfaces errors consistently across embedded mode's Go return values, the
-server-mode REST admin API's JSON error envelope, and webhook delivery failures. This
-page lists each error code, the condition that produces it, and the matching HTTP
-status where applicable.
+Pipewave reports errors in four places: Go return values, JSON bodies of the REST APIs,
+plain-text responses to connecting clients, and the `error` field of message frames. This
+page lists the errors Pipewave itself produces. Errors returned by your own callbacks pass
+through with your text.
 
-Use it as a lookup when handling an error response rather than as an introductory
-guide to error handling.
+## Error codes
 
-## REST admin API error envelope
+These are values of `aerror.ErrorCode`. The REST APIs send the name as a string.
 
-Every non-2xx response from the REST admin API (except the one exception below) is:
+| Code | HTTP status | Cause | What to do |
+|---|---|---|---|
+| `ErrInvalidInput` | `400` | Invalid JSON, an unknown field, or a missing required field in a REST request | Read `message`, which names the problem |
+| `ErrValidateRequired` | `400` | `RegisterDevice` or `UnregisterDevice` without a user ID or token | Pass both |
+| `ErrValidateOneOf` | `400` | `RegisterDevice` with a platform other than `web`, `ios` or `android` | Use one of the three |
+| `LogicErrMissingAuthHeader` | `401` | Admin API: missing or wrong API key. Device API: the user's token is missing, rejected or anonymous | Check the key, or the user's token. The message says "API key" in both cases |
+| `RateLimitExceeded` | `429` on the device API | Too many requests from one IP address | Wait. `Retry-After` is set to 1 second |
+| `ErrUnexpectedDatabase` | `500` | A PostgreSQL query failed | Check the database and the server log |
+| `ErrUnexpectedDynamoDB` | `500` | A DynamoDB request failed | Same |
+| `ErrUnexpectedPubsub` | `500` | `SendToAll`, `SendToAuthenticated` or `SendToAnonymous` could not publish to Valkey | Check Valkey. The message was not sent |
+| `ErrUnexpectedBussiness` | `500` | `CleanUp` failed in part or completely | Check the server log for the failed step |
+
+The server log also contains codes that never reach a caller: `ErrServerAtCapacity` when
+`MAX_CONNECTIONS` is reached, `ErrServerIsShuttingDown` while the container is unhealthy or
+stopping, and `ErrUnexpectedSyscall` when a socket could not be registered.
+
+A send to a user or session that does not exist is **not** an error. It returns `nil`, or
+`{"sent": true}` in the REST API. See
+[Delivery guarantees](/docs/architecture/delivery-guarantees/).
+
+### Status ranges
+
+Each code belongs to a numeric range that sets its HTTP status:
+
+| Range | Status |
+|---|---|
+| 11 to 30 | `400` |
+| 2001 to 2018 | `401` |
+| 3001 to 3002 | `404` |
+| 4001 to 4008 | `403` |
+| 6001 to 6021 | `500` |
+| 8001 to 8002 | `500` |
+
+The package defines more codes than the ones above. Pipewave does not return them.
+Compare codes by name, not by number.
+
+### In Go
+
+Service methods return an `aerror.AError`. It is a normal `error`, and `nil` on success:
+
+```go title="send.go"
+package app
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+
+	pipewave "github.com/pipewave-dev/go-pkg"
+	"github.com/pipewave-dev/go-pkg/shared/aerror"
+)
+
+func broadcast(ctx context.Context, pw pipewave.ModuleDelivery, payload []byte) {
+	aErr := pw.Services().SendToAll(ctx, "NEWS", payload)
+	if aErr == nil {
+		return
+	}
+	if errors.Is(aErr, aerror.ErrUnexpectedPubsub) {
+		slog.ErrorContext(ctx, "Valkey is unreachable, broadcast not sent")
+		return
+	}
+	slog.ErrorContext(ctx, "broadcast failed",
+		slog.String("code", aErr.ErrorCode().String()), slog.Any("error", aErr))
+}
+```
+
+## REST error format
+
+The admin API and the device API answer errors with:
 
 ```json
-{ "error": { "code": "<code>", "message": "..." } }
+{ "error": { "code": "ErrInvalidInput", "message": "msg_type is required" } }
 ```
 
-`code` is the string form of an `aerror.ErrorCode` constant (see below); `message` is
-a human-readable description. The HTTP status matches the code's declared range.
+Exceptions:
 
-The one exception: `GET /api/v1/webhook/public-key` returns a flat
-`{"error":"<string>"}` on 404, not the nested shape above — a client error parser
-written against the nested shape will break on it.
+- `GET /api/v1/webhook/public-key` answers `404` with a flat
+  `{"error": "webhook signature is disabled"}`.
+- An unknown path answers `404` with plain text.
+- `GET /healthz` answers `503` with `{"healthy": false}`.
 
-Auth failure on the admin API specifically returns `401` with code
-`LogicErrMissingAuthHeader`. A `400` for a malformed request body carries code
-`ErrInvalidInput`.
+[REST admin API](/docs/server/rest-admin-api/) lists the statuses per endpoint.
 
-## `aerror.ErrorCode` ranges
+## Errors while connecting
 
-Pipewave's Go source (`shared/aerror`) defines a single `ErrorCode` integer type whose
-numeric ranges determine the HTTP status `HttpCode()` maps it to. Every check in
-`HttpCode()` uses strict `>`/`<` comparisons against a `start*`/`end*` pair, so a code
-must sit *strictly between* those two sentinels to match a range — landing exactly on
-a `start*`/`end*` boundary value does not count as being in the range (those sentinel
-constants are never assigned to a real error, so this only matters for reasoning about
-the boundaries themselves, not for any usable code):
+These responses are plain text. `401` bodies contain the error text of your `InspectToken`
+callback, so do not put internal details into it.
 
-| Range | HTTP status | Purpose |
+| Status | Text | Cause |
 |---|---|---|
-| `ErrOrigin` (`1`) | `505` (see note below) | generic origin/passthrough error |
-| `11`–`30` (strictly between `start400=10` and `end400=31`) | `400 Bad Request` | invalid input and field validation errors |
-| `2001`–`2018` (strictly between `start401=2000` and `end401=2019`) | `401 Unauthorized` | authentication and session errors |
-| `4001`–`4008` (strictly between `start403=4000` and `end403=4009`) | `403 Forbidden` | authorization and rate-limit errors |
-| `3001`–`3002` (strictly between `start404=3000` and `end404=3003`) | `404 Not Found` | missing records |
-| `8001`–`8002` (strictly between `start500NoTrace=8000` and `end500NoTrace=8003`) | `500 Internal Server Error` | internal errors deliberately not traced/logged with a stack trace |
-| `6001`–`6021` (strictly between `start500=6000` and `end500=6022`) | `500 Internal Server Error` | unexpected/infrastructure errors |
+| `400` | `Missing X-Pipewave-ID header` | The client sent no instance ID |
+| `400` | `Missing or invalid anonymous instance id; call /issue-tmp-token first` | An anonymous client polled without a valid server-issued ID |
+| `401` | `Missing Authorization header` | No token. `InspectToken` was not called |
+| `401` | Your error text | `InspectToken` returned an error |
+| `401` | `Missing connection token` | `/gw` without `tk` |
+| `401` | `Record not found.` | `tk` was used before, or is older than 10 seconds |
+| `404` | `no active polling session` | `/lp-send` reached a container without this session. See [Sticky sessions](/docs/guides/sticky-sessions/) |
+| `409` | `active WebSocket connection exists for this session` | Two clients use the same instance ID |
+| `410` | `polling session has been closed`, or empty | The polling session ended. Poll again |
+| `429` | `Too many requests` | Too many token requests from one IP address |
 
-The order above matches the order `HttpCode()` actually checks the ranges in — the
-`500NoTrace` range is checked *before* the general `500` range, though this has no
-practical effect since the two ranges do not overlap.
+[Wire protocol](/docs/reference/wire-protocol/#endpoints) lists every status per endpoint,
+and the [WebSocket close codes](/docs/reference/wire-protocol/#reconnecting).
 
-### `ErrOrigin` is a documented bug, not a 400
+## Errors sent to clients
 
-The doc comment on `ErrOrigin` claims "Origin error (Use origin message, 400)," but
-the code does not do that. `ErrOrigin` is declared in its own `const` block as
-`iota + 1`, so its value is `1` — a full 9 below where the 400 range actually starts
-(`start400 = 10`, and the range requires `e > start400`, i.e. `e >= 11`). Because `1`
-is below every range's lower bound, `ErrOrigin` fails all six range checks in
-`HttpCode()` and falls through to the function's final line:
+These arrive in the `error` field of a frame on an open connection.
 
-```go
-return http.StatusHTTPVersionNotSupported // unreachable
-```
+| Text | Message type | Cause |
+|---|---|---|
+| Your error text | The type of the request | `HandleMessage` returned an error. The text is sent as it is |
+| `Rate limit exceeded.` | The type of the request | The user is over `RATE_LIMITER.USER_RATE`, or the anonymous limit. The message was not handled |
+| `Invalid input schema` | `error` | The frame could not be decoded |
 
-That comment is itself wrong: this line is not unreachable — passing `ErrOrigin` to
-`HttpCode()` reaches it and returns **505 HTTP Version Not Supported**, not 400. If
-your code relies on `ErrOrigin.HttpCode()` for a 400 response, it will not get one;
-treat this as a known discrepancy between the doc comment and the implementation
-rather than working around it silently.
+In the SDK, receive them with `onError` or `usePipewaveError`. Errors that the SDK itself
+creates, such as `WebSocket is not open`, are in
+[Errors and reconnection](/docs/sdk/errors-and-reconnection/#send-errors).
 
-### Selected codes by range
+## Webhook errors
 
-**400 (validation):** `ErrInvalidInput`, `ErrManyValidation`, `ErrValidateRequired`,
-`ErrValidateLen`, `ErrValidateMin`, `ErrValidateMax`, `ErrValidateEq`,
-`ErrValidateNe`, `ErrValidateLt`, `ErrValidateLte`, `ErrValidateGt`,
-`ErrValidateGte`, `ErrValidateOneOf`, `ErrValidateIndividualNumber`,
-`ErrValidateImageBase64`, `ErrValidatePassword`, `ErrValidateUsername`,
-`ErrValidateEmail`, `ErrValidatePhone`, `ErrValidateUUID`.
+In server mode, a failed callback to your backend turns into one of these texts for the
+client:
 
-**401 (authentication):** `SessionExceededMaxAge`, `LogicErrSessionExpired`,
-`LogicErrUserNeedVerified`, `InvitationTokenInvalid`, `ConfirmationTokenInvalid`,
-`ResetPasswordTokenInvalid`, `RefreshTokenInvalid`, `LogicErrMissingAuthHeader`
-(returned for a missing/invalid admin API key), `LogicErrAccessTokenVerifyFail`,
-`LogicErrSessionHasBeenRevoked`, `LogicErrWrongPassword`,
-`LogicErrAlreadyExistedPassword`, `LogicErrEmailOrPasswordIncorrect`,
-`ErrAccessTokenFormat`, `ErrConfirmationTokenFormat`, `ErrInvitationTokenFormat`,
-`ErrSignupConfirmTokenInvalid`, `ErrEmailUserAlreadyExists`.
+| Your backend's answer | `inspect_token` | `on_new_connection` | `handle_message` |
+|---|---|---|---|
+| `4xx` with `{"error": "text"}` | `text` | `text` | `text` |
+| Other `4xx` | `inspect_token rejected` | `on_new_connection rejected` | `handle_message rejected` |
+| `5xx`, timeout, no connection, open circuit breaker | `authentication failed` | `connection rejected` | `upstream error` |
 
-**403 (authorization):** `LogicErrRefreshTokenIsExpired`,
-`LogicErrSessionHasBeenRevokedOrExpired`, `LogicErrSessionIsNotExisted`,
-`LogicErrInvalidRefreshToken`, `LogicErrInvalidToken`,
-`LogicRefreshTokenMustUseOnlyOnce`, `RateLimitExceeded`, `InvalidInputSchema`.
+Texts from `on_new_connection` reach only long-polling clients. A WebSocket client sees its
+connection close without a reason.
 
-**404 (not found):** `RecordNotFound`, `ErrDdbDuplicatedItem`.
+The server log has the full cause. There you may find
+`webhook: circuit breaker is open`, which means that earlier calls failed and this one was
+not attempted, and `webhook: callback returned status …`.
+[Webhooks](/docs/server/webhook/) describes retries and the circuit breaker.
 
-**500 (unexpected/infrastructure):** `ErrUnmarshal`, `ErrMarshal`,
-`ErrUnexpectedInput`, `ErrUnexpectedConfig`, `ErrUnexpectedTemplate`,
-`ErrUnexpectedSES`, `ErrUnexpectedRedis`, `ErrUnexpectedDatabase`,
-`ErrUnexpectedDynamoDB`, `ErrUnexpectedBussiness`, `ErrUnexpectedNetwork`,
-`ErrUnexpectedSyscall`, `ErrUnexpectedCodeLogic`,
-`ErrUnexpectedShouldUnreachable`, `ErrUnexpectedWithMsg`,
-`LogicErrDuplicateRecord`, `LogicErrOauth2ClientSecretNotMatch`,
-`LogicErrOauth2PkceCodeVerifierNotMatch`, `ErrUnexpectedPubsub`,
-`ErrServerIsShuttingDown`, `ErrServerAtCapacity`.
+## Related
 
-**500, not traced:** `ErrPermissionDenied`, `ActionNotAllowed`.
-
-## Webhook delivery errors
-
-These are Go-level errors from the callback delivery path (`server/webhook`), not
-`aerror.ErrorCode` values — they describe why a callback call to your backend failed,
-not why your backend rejected a request:
-
-| Error | Meaning |
-|---|---|
-| `ErrCircuitOpen` | The circuit breaker is currently open; the call was not attempted against your backend at all. |
-| `CallError{Status, Body}` | Your backend answered with a non-2xx status. A `4xx` here is a deliberate rejection (never retried); a `5xx` counts as an infrastructure failure and may be retried per the sync/async retry rules described in [Webhooks](/docs/server/webhook/). |
-
-## Deliberate webhook rejections
-
-When your `inspect_token` or `on_new_connection` webhook handler wants to reject a
-connection, respond `4xx` with `{"error":"your message"}` — that message string is
-surfaced to the end client verbatim. Any other failure mode (timeout, 5xx, transport
-error, open breaker) is sanitized before reaching the client: the client sees only a
-generic message such as `authentication failed`, `connection rejected`, or
-`upstream error`, while full detail goes to the server log. See
-[Webhooks](/docs/server/webhook/) for the complete failure-semantics table.
+- [Troubleshooting](/docs/troubleshooting/): fixes by symptom
+- [Wire protocol](/docs/reference/wire-protocol/)

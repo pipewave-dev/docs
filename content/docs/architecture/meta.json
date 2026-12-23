@@ -6,6 +6,7 @@
     "scaling",
     "long-polling-fallback",
     "reconnect-replay",
+    "delivery-guarantees",
     "adapters"
   ]
 }

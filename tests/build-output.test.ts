@@ -1,9 +1,14 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { join, extname } from 'node:path';
+import mermaid from 'mermaid';
+import { parse } from 'yaml';
+import { VERSION_TOKENS, resolveVersions } from '../src/lib/versions';
 
 const OUT = 'out';
 const CONTENT = 'content/docs';
+const OPENAPI = 'openapi/pipewave-server.yaml';
+const API_DIR = 'server/api';
 
 function walk(dir: string, ext: string): string[] {
   if (!existsSync(dir)) return [];
@@ -16,22 +21,71 @@ function walk(dir: string, ext: string): string[] {
 
 const mdxFiles = () => walk(CONTENT, '.mdx');
 const htmlFiles = () => walk(OUT, '.html');
+const read = (path: string) => readFileSync(path, 'utf8');
+
+/** Path under /docs/ of an MDX file: `server/api` for server/api/index.mdx, `` for the home page. */
+const slugOf = (mdx: string) =>
+  mdx
+    .replace(`${CONTENT}/`, '')
+    .replace(/\.mdx$/, '')
+    .replace(/(^|\/)index$/, '');
+
+interface Operation {
+  slug: string;
+  method: string;
+  path: string;
+  title: string;
+  statuses: string[];
+}
+
+const operations: Operation[] = Object.entries(
+  parse(read(OPENAPI)).paths as Record<string, Record<string, Record<string, unknown>>>,
+).flatMap(([path, item]) =>
+  Object.entries(item)
+    .filter(([method]) => /^(get|put|post|delete|patch)$/.test(method))
+    .map(([method, operation]) => ({
+      slug: `${API_DIR}/${operation.operationId as string}`,
+      method: method.toUpperCase(),
+      path,
+      title: operation.summary as string,
+      statuses: Object.keys(operation.responses as object),
+    })),
+);
+
+/** Every docs page, whether it comes from an MDX file or from the OpenAPI file. */
+const pageSlugs = () => [...mdxFiles().map(slugOf), ...operations.map(({ slug }) => slug)];
+const pageHtml = (slug: string) => join(OUT, 'docs', slug, 'index.html');
+const pageMarkdown = (slug: string) => join(OUT, 'llms-mdx', `${slug || 'index'}.md`);
+
+const decode = (html: string) =>
+  html
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#x27;', "'")
+    .replaceAll('&amp;', '&');
+
+/** What a reader without JavaScript sees. */
+const textOf = (html: string) =>
+  decode(html.replace(/<script[\s\S]*?<\/script>/g, '').replace(/<[^>]+>/g, ''));
+
+/** MDX source without fenced code blocks, where a component name is only an example. */
+const withoutFences = (mdx: string) => mdx.replace(/^\s*```[\s\S]*?^\s*```/gm, '');
+
+const allFiles = () =>
+  readdirSync(OUT, { withFileTypes: true, recursive: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name));
+const textFiles = () => allFiles().filter((file) => !/\.(png|ico|woff2?|jpg)$/.test(file));
 
 describe('static export', () => {
   beforeAll(() => {
     if (!existsSync(OUT)) throw new Error('out/ missing — run `pnpm build` first');
   });
 
-  it('emits one HTML file per MDX page', () => {
-    // Every content page must have a corresponding prerendered HTML file.
-    for (const mdx of mdxFiles()) {
-      const slug = mdx.replace(`${CONTENT}/`, '').replace(/\.mdx$/, '');
-      const candidates =
-        slug === 'index'
-          ? [join(OUT, 'docs', 'index.html')]
-          : [join(OUT, 'docs', slug, 'index.html'), join(OUT, 'docs', `${slug}.html`)];
-      expect(candidates.some(existsSync), `no HTML emitted for ${mdx}`).toBe(true);
-    }
+  it('emits one HTML file per page', () => {
+    for (const slug of pageSlugs())
+      expect(existsSync(pageHtml(slug)), `no HTML emitted for ${slug || 'index'}`).toBe(true);
   });
 
   it('renders prose into the HTML, not just a JS bundle', () => {
@@ -63,7 +117,7 @@ describe('static export', () => {
       join(OUT, '_not-found', 'index.html'),
     ]);
     for (const file of htmlFiles()) {
-      if (file.includes('/api/') || notFoundArtifacts.has(file)) continue;
+      if (notFoundArtifacts.has(file)) continue;
       const html = readFileSync(file, 'utf8');
       expect(html, `${file} missing <title>`).toMatch(/<title>/);
       expect(html, `${file} missing description`).toMatch(/name="description"/);
@@ -80,19 +134,19 @@ describe('static export', () => {
       `no search index at ${indexPath}`,
     ).toBe(true);
     const raw = readFileSync(indexPath, 'utf8');
-    for (const mdx of mdxFiles()) {
-      const slug = mdx.replace(`${CONTENT}/`, '').replace(/\.mdx$/, '').replace(/\/index$/, '');
-      if (slug === 'index') continue;
-      expect(raw.includes(slug), `search index missing ${slug}`).toBe(true);
-    }
+    for (const slug of pageSlugs())
+      expect(raw.includes(`"/docs${slug && `/${slug}`}"`), `search index missing ${slug}`).toBe(true);
   });
 
   it('lists every page in the sitemap', () => {
     const sitemapPath = join(OUT, 'sitemap.xml');
     expect(existsSync(sitemapPath), `sitemap not emitted at ${sitemapPath}`).toBe(true);
     const sitemap = readFileSync(sitemapPath, 'utf8');
-    const urls = (sitemap.match(/<loc>/g) ?? []).length;
-    expect(urls).toBeGreaterThanOrEqual(mdxFiles().length);
+    for (const slug of pageSlugs())
+      expect(
+        sitemap.includes(`/docs/${slug && `${slug}/`}</loc>`),
+        `sitemap missing ${slug || 'index'}`,
+      ).toBe(true);
   });
 
   it('matches every sitemap <loc> to the emitted page’s own canonical URL', () => {
@@ -131,10 +185,11 @@ describe('static export', () => {
     const path = candidates.find((c) => existsSync(c) && statSync(c).isFile());
     expect(path, `llms.txt not emitted (looked in ${candidates.join(', ')})`).toBeDefined();
     const plain = readFileSync(path!, 'utf8').replace(/<[^>]+>/g, '');
-    for (const mdx of mdxFiles()) {
-      const slug = mdx.replace(`${CONTENT}/`, '').replace(/\.mdx$/, '').replace(/\/index$/, '');
-      if (slug === 'index') continue;
-      expect(plain.includes(slug), `llms.txt missing ${slug}`).toBe(true);
+    const full = read(join(OUT, 'llms-full.txt'));
+    for (const slug of pageSlugs()) {
+      const path = `/docs/${slug && `${slug}/`}`;
+      expect(plain.includes(`${path}): `), `llms.txt missing ${path}`).toBe(true);
+      expect(full.includes(`${path}\n`), `llms-full.txt missing ${path}`).toBe(true);
     }
   });
 
@@ -157,6 +212,129 @@ describe('static export', () => {
     expect(broken, `broken links:\n${broken.join('\n')}`).toEqual([]);
   });
 
+  it('has no broken anchors', () => {
+    const ids = new Map<string, Set<string>>();
+    const idsOf = (file: string) => {
+      let found = ids.get(file);
+      if (!found) {
+        found = new Set([...read(file).matchAll(/ id="([^"]+)"/g)].map((m) => decode(m[1]!)));
+        ids.set(file, found);
+      }
+      return found;
+    };
+    const broken: string[] = [];
+    for (const file of htmlFiles()) {
+      for (const [, path, hash] of read(file).matchAll(/href="(\/[^"#?]*)?#([^"]+)"/g)) {
+        const target = path ? join(OUT, path, 'index.html') : file;
+        // A missing page is reported by the previous test.
+        if (!existsSync(target)) continue;
+        if (!idsOf(target).has(decodeURIComponent(decode(hash!))))
+          broken.push(`${file} -> ${path ?? ''}#${hash}`);
+      }
+    }
+    expect(broken, `broken anchors:\n${broken.join('\n')}`).toEqual([]);
+  });
+
+  it('resolves version tokens everywhere', () => {
+    const unresolved = textFiles().filter((file) => {
+      const content = read(file);
+      return Object.keys(VERSION_TOKENS).some((token) => content.includes(token));
+    });
+    expect(unresolved).toEqual([]);
+
+    const search = read(join(OUT, 'api', 'search'));
+    const full = read(join(OUT, 'llms-full.txt'));
+    for (const mdx of mdxFiles()) {
+      const slug = slugOf(mdx);
+      for (const [token, version] of Object.entries(VERSION_TOKENS)) {
+        const source = read(mdx);
+        if (!source.includes(token)) continue;
+        expect(textOf(read(pageHtml(slug))), `${slug} HTML: ${token}`).toContain(version);
+        expect(read(pageMarkdown(slug)), `${slug} Markdown: ${token}`).toContain(version);
+        expect(full).toContain(version);
+        // Code blocks are not part of the search index.
+        if (withoutFences(source).includes(token)) expect(search).toContain(version);
+      }
+    }
+  });
+
+  it('resolves every token in a string', () => {
+    for (const [token, version] of Object.entries(VERSION_TOKENS))
+      expect(resolveVersions(`a ${token} b ${token}`)).toBe(`a ${version} b ${version}`);
+  });
+
+  it('mentions no internal hostname', () => {
+    const offenders = textFiles().filter((file) => /localsvc|ponos-tech|verdaccio/i.test(read(file)));
+    expect(offenders).toEqual([]);
+  });
+
+  it('offers every page as Markdown', () => {
+    for (const slug of pageSlugs()) {
+      const file = pageMarkdown(slug);
+      expect(existsSync(file), `${file} not emitted`).toBe(true);
+      const markdown = read(file);
+      expect(markdown, file).toMatch(/^# .+\n\nURL: https:/);
+      expect(markdown, `${file} leaks frontmatter`).not.toMatch(/^description: /m);
+      const html = read(pageHtml(slug));
+      expect(html, `${slug} has no copy button`).toContain('Copy page as Markdown');
+      expect(html, `${slug} does not link its Markdown`).toContain(`href="${file.slice(OUT.length)}"`);
+    }
+  });
+
+  it('has a social image for every page', () => {
+    for (const file of [join(OUT, 'index.html'), ...pageSlugs().map(pageHtml)]) {
+      const html = read(file);
+      const image = html.match(/property="og:image" content="([^"]+)"/)?.[1];
+      expect(image, `${file} has no og:image`).toBeDefined();
+      expect(html).toContain(`name="twitter:image" content="${image}"`);
+      const png = readFileSync(join(OUT, new URL(image!).pathname));
+      expect(png.subarray(1, 4).toString(), `${image} is not a PNG`).toBe('PNG');
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1200, 630]);
+    }
+  });
+
+  it('documents every API operation', () => {
+    expect(operations.length).toBeGreaterThan(0);
+    const nav = JSON.parse(read(join(CONTENT, API_DIR, 'meta.json'))).pages as string[];
+    const index = read(pageHtml(API_DIR));
+    const search = read(join(OUT, 'api', 'search'));
+    for (const { slug, method, path, title, statuses } of operations) {
+      expect(nav, `${slug} is not in meta.json`).toContain(slug.replace(`${API_DIR}/`, ''));
+      expect(index, `${slug} is not on the index page`).toContain(`href="/docs/${slug}/"`);
+      expect(textOf(index)).toContain(`${method} ${path}`);
+      expect(search, `${slug} is not searchable by path`).toContain(`${method} ${path}`);
+      const html = read(pageHtml(slug));
+      expect(textOf(html)).toContain(title);
+      expect(textOf(html)).toContain(`${method}${path}`);
+      for (const status of statuses) expect(html).toContain(`id="response-${status}"`);
+    }
+  });
+
+  it('keeps diagrams, tabs and accordions readable without JavaScript', async () => {
+    for (const mdx of mdxFiles()) {
+      const source = withoutFences(read(mdx));
+      const html = read(pageHtml(slugOf(mdx)));
+      const count = (pattern: RegExp, text: string) => (text.match(pattern) ?? []).length;
+
+      const charts = [...html.matchAll(/<pre data-mermaid-source=""[^>]*><code>([\s\S]*?)<\/code>/g)];
+      expect(charts.length, `${mdx}: diagrams`).toBe(count(/<Mermaid\b/g, source));
+      for (const [, chart] of charts)
+        await expect(mermaid.parse(decode(chart!)), `${mdx}: invalid chart\n${chart}`).resolves.toBeTruthy();
+
+      expect(count(/<details\b/g, html), `${mdx}: accordions`).toBe(count(/<Accordion\b/g, source));
+      const panels = html.match(/<div [^>]*role="tabpanel"[^>]*>(<\/div>)?/g) ?? [];
+      expect(panels.length, `${mdx}: tabs`).toBe(count(/<Tab\b/g, source));
+      expect(panels.filter((panel) => panel.endsWith('</div>')), `${mdx}: empty tab`).toEqual([]);
+    }
+  });
+
+  it('helps readers who land on a missing page', () => {
+    const html = read(join(OUT, '404.html'));
+    expect(html).toContain('href="/docs/getting-started/quickstart-embedded/"');
+    expect(html).toContain('href="/docs/getting-started/quickstart-server/"');
+    expect(html).toContain('Search the docs');
+  });
+
   it('ships no react-grab / dev-tooling script in the exported site', () => {
     // react-grab is loaded in src/app/layout.tsx behind
     // `process.env.NODE_ENV === 'development'`, so the production build should
@@ -169,14 +347,12 @@ describe('static export', () => {
     // Every emitted file is swept, not just HTML — an un-eliminated <Script>
     // can surface as a URL string inside a JS chunk under out/_next as well as
     // in prerendered markup.
-    const allFiles = readdirSync(OUT, { withFileTypes: true, recursive: true })
-      .filter((e) => e.isFile())
-      .map((e) => join(e.parentPath, e.name));
-    expect(allFiles.length).toBeGreaterThan(0);
+    const files = allFiles();
+    expect(files.length).toBeGreaterThan(0);
 
     const forbidden = [/react-grab/i, /unpkg\.com/i];
     const offenders: string[] = [];
-    for (const file of allFiles) {
+    for (const file of files) {
       const content = readFileSync(file, 'utf8');
       for (const pattern of forbidden) {
         if (pattern.test(content)) offenders.push(`${file} matches ${pattern}`);

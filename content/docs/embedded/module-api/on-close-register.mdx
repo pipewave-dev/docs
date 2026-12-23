@@ -1,27 +1,95 @@
 ---
 title: "OnCloseRegister"
-description: OnCloseRegister registers callbacks invoked when a WebSocket connection closes, supporting both one-shot per-connection registration and a persistent listener for all closes.
+description: OnCloseRegister runs your callbacks when connections close, for WebSocket and long polling alike. Watch one session once, or every session for the life of the process.
 ---
 
-`OnCloseRegister` lets you observe connections closing, either by registering for one
-specific connection — automatically removed after it fires once — or by registering a
-persistent callback that runs for every connection close.
+`OnCloseRegister` returns a registry of callbacks for closed connections. Register one for a single
+session, which runs once, or one for all sessions. It covers WebSocket and long polling, unlike
+[`Fns.OnCloseConnection`](/docs/embedded/lifecycle-hooks/#oncloseconnection).
+
+## Signature
+
+```go title="Signature"
+OnCloseRegister() wsSv.OnCloseStuffFn
+```
+
+`wsSv` is `github.com/pipewave-dev/go-pkg/core/service/websocket`. The methods you use are:
+
+| Method | Runs |
+|---|---|
+| `Register(auth types.WebsocketAuth, fn func(auth types.WebsocketAuth))` | Once, when the session with this `UserID` and `InstanceID` closes. Then it is removed. A second `Register` for the same session replaces the first |
+| `RegisterAll(fn func(auth types.WebsocketAuth))` | For every connection that closes, for the life of the process. It cannot be removed |
+
+`GetStuffs` and `Do` are also part of the interface. Pipewave calls `Do` itself.
+
+## Behaviour
+
+- Callbacks run on the instance that held the connection. Register `Register` callbacks there, for
+  example inside [OnNewRegister](/docs/embedded/module-api/on-new-register/) or `HandleMessage`.
+- A long-polling session closes 5 seconds after the client stops polling.
+- During [Shutdown](/docs/embedded/module-api/shutdown/) they run for all connections of the instance.
+- They do not run when the process crashes.
+- They run synchronously and delay the cleanup of the connection. Start a goroutine for slow work.
+- **Call `RegisterAll` during startup**, before the server accepts connections. Adding callbacks while
+  connections are closing is not safe.
+
+A closed connection does not mean that the user is gone. The client may reconnect at once, and other
+tabs may be open. For "user went offline", wait for `HEARTBEAT_CUTOFF` and then ask
+[CheckOnline](/docs/embedded/module-api/check-online/).
+
+## Example
+
+```go title="last_seen.go"
+package app
+
+import (
+    "context"
+    "log/slog"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+// TrackOffline calls onOffline once a user has had no session for a while.
+// grace must be longer than HEARTBEAT_CUTOFF, for example 70 seconds.
+func TrackOffline(pw pipewave.ModuleDelivery, grace time.Duration, onOffline func(userID string)) {
+    pw.Services().OnCloseRegister().RegisterAll(func(auth pwTypes.WebsocketAuth) {
+        if auth.IsAnonymous() {
+            return
+        }
+        time.AfterFunc(grace, func() {
+            ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+            defer cancel()
+
+            online, aErr := pw.Services().CheckOnline(ctx, auth.UserID)
+            if aErr != nil {
+                slog.Error("check presence", "error", aErr)
+                return
+            }
+            if !online {
+                onOffline(auth.UserID)
+            }
+        })
+    })
+}
+```
+
+To react to one session only:
 
 ```go
-onClose := h.i.Services().OnCloseRegister()
-
-// Register for a specific connection/session
-onClose.Register(auth, func(auth pwTypes.WebsocketAuth) {
-    // Called when this specific connection closes
-    // Automatically removed after firing once
-})
-
-// Register for ALL connections closing
-onClose.RegisterAll(func(auth pwTypes.WebsocketAuth) {
-    // Called every time any connection closes
+pw.Services().OnCloseRegister().Register(auth, func(auth pwTypes.WebsocketAuth) {
+    slog.Info("session closed", "user_id", auth.UserID, "instance_id", auth.InstanceID)
 })
 ```
 
-> `Register` fires once and is automatically removed. `RegisterAll` is a persistent global handler.
+## Notes
 
-> **Live example:** [`go-embedded-example/02-hooks-demo`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo) is the runnable demo covering this API.
+`onOffline` in the example can run more than once for the same user when several tabs close together,
+and not at all if the process stops during the wait. Make the work repeatable.
+
+## Related
+
+- [OnNewRegister](/docs/embedded/module-api/on-new-register/)
+- [Lifecycle hooks](/docs/embedded/lifecycle-hooks/)
+- [Hooks example](/docs/examples/hooks/)

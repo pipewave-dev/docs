@@ -1,14 +1,75 @@
 ---
 title: "DisconnectUser"
-description: DisconnectUser force-disconnects every session belonging to a user across all tabs and devices, typically used for bans, forced re-authentication, or hijacking response.
+description: DisconnectUser closes every session of a user on all instances. Combine it with a refused token to enforce bans, forced sign-outs and permission changes.
 ---
 
-`DisconnectUser` closes every active session of a user at once, across every tab,
-device, and container. Use it to enforce a ban, force re-authentication after a
-credential change, or respond to a suspected session hijack.
+`DisconnectUser` closes all sessions of a user, on every instance. An open WebSocket is not
+authenticated again by itself, so this is how you apply a ban, a password change or a new role to
+people who are already connected.
 
-```go
-aErr := h.i.Services().DisconnectUser(ctx, "user-123")
+## Signature
+
+```go title="Signature"
+DisconnectUser(ctx context.Context, userID string) aerror.AError
 ```
 
-Use for banning users, forced re-authentication, or session hijacking response.
+## Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database lookup and publishing |
+| `userID` | `string` | The user to disconnect |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | Sessions on this instance are closed and other instances were asked to close theirs. Also returned when the user has no session |
+| `ErrUnexpectedDatabase` | The sessions could not be read. None was closed |
+
+A failure to reach another instance is logged, not returned.
+
+## Behaviour
+
+- Close callbacks run for each session, on the instance that held it.
+- The sessions are treated like dropped connections: `CheckOnline` stays true for up to a minute, and
+  [SendToUser](/docs/embedded/module-api/send-to-user/) still stores messages for them during that
+  time.
+- **Clients reconnect on their own.** Change what
+  [InspectToken](/docs/embedded/inspect-token/) returns for this user first, then disconnect them.
+  Clear your token cache as well, if you have one.
+
+## Example
+
+```go title="ban.go"
+package app
+
+import (
+    "context"
+    "fmt"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// BanUser blocks new connections first and closes the open ones second.
+func BanUser(ctx context.Context, pw pipewave.ModuleDelivery, userID string, markBanned func(context.Context, string) error) error {
+    if err := markBanned(ctx, userID); err != nil {
+        return fmt.Errorf("mark %s as banned: %w", userID, err)
+    }
+    if aErr := pw.Services().DisconnectUser(ctx, userID); aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+## Notes
+
+- To tell the client why, send a message before you disconnect. Delivery is not guaranteed.
+- With the DynamoDB repository, only sessions on the calling instance are closed. See
+  [known limits](/docs/embedded/configuration/#dynamodb).
+
+## Related
+
+- [DisconnectSession](/docs/embedded/module-api/disconnect-session/): one tab or device
+- [InspectToken](/docs/embedded/inspect-token/)

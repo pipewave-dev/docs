@@ -1,0 +1,361 @@
+---
+title: Authentication
+description: Connect Pipewave to your login system with Bearer tokens or JWTs, refresh expired tokens, end sessions on logout, and let anonymous visitors in.
+---
+
+Pipewave has no user database. The client sends the access token your app already has, and
+your code answers one question: which user does this token belong to? Every later send, such
+as `SendToUser("alice", ...)`, uses the user ID from that answer.
+
+You write two functions: `getAccessToken` in the client, and a token check in your backend.
+The check is `InspectToken` in embedded mode, and the `inspect_token` webhook or built-in
+JWT verification in server mode.
+
+## How a client gets in
+
+<Mermaid chart={`
+sequenceDiagram
+    participant C as Client SDK
+    participant P as Pipewave
+    participant B as Your token check
+    C->>C: getAccessToken()
+    C->>P: POST /issue-tmp-token (Authorization, X-Pipewave-ID)
+    P->>B: Raw Authorization header and request headers
+    B-->>P: User ID, or an error
+    P-->>C: One-time connection token, valid for 10 seconds
+    C->>P: WebSocket /gw?tk=connection token
+    P-->>C: Connected
+`} />
+
+Browsers cannot set headers on a WebSocket request. The SDK therefore exchanges the access
+token for a one-time token first, so your access token never appears in a URL.
+
+Your check runs on these requests:
+
+| Request | Runs your check |
+|---|---|
+| `POST /issue-tmp-token`, for each connection attempt | Yes |
+| `GET /gw`, the WebSocket itself | No, it uses the one-time token |
+| Messages on an open WebSocket | No |
+| `POST /lp` and `POST /lp-send`, long polling | Yes, on every request |
+| `POST` and `DELETE /api/v1/devices` | Yes |
+
+A client on long polling can trigger the check several times per second. If it needs a
+database or network call, cache the result for a few seconds.
+
+## Check the token
+
+Pipewave passes the `Authorization` header to you unchanged. The SDK sends
+`Bearer <token>`, so remove the `Bearer ` prefix before you use the value. If you forget,
+the user ID becomes `Bearer alice`, and messages sent to `alice` reach nobody.
+
+<Tabs items={['Embedded', 'Server: webhook', 'Server: JWT']}>
+<Tab value="Embedded">
+
+This example verifies an HS256 token with
+[golang-jwt](https://github.com/golang-jwt/jwt). Use the library and key type your login
+service already uses.
+
+```go title="auth.go"
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// inspectToken decides who a client is. secret is the key your login service signs with.
+func inspectToken(secret []byte) func(context.Context, string, http.Header) (string, bool, map[string]string, error) {
+	return func(_ context.Context, header string, _ http.Header) (string, bool, map[string]string, error) {
+		token, ok := strings.CutPrefix(header, "Bearer ")
+		if !ok || token == "" {
+			return "", false, nil, errors.New("missing bearer token")
+		}
+
+		var claims jwt.RegisteredClaims
+		_, err := jwt.ParseWithClaims(token, &claims,
+			func(*jwt.Token) (any, error) { return secret, nil },
+			jwt.WithValidMethods([]string{"HS256"}),
+			jwt.WithExpirationRequired(),
+			jwt.WithIssuer("https://login.example.com"),
+			jwt.WithAudience("my-app"),
+		)
+		if err != nil || claims.Subject == "" {
+			return "", false, nil, errors.New("invalid token")
+		}
+		return claims.Subject, false, nil, nil
+	}
+}
+```
+
+Pass it to `SetFns` as `InspectToken: inspectToken(secret)`. The four return values are the
+user ID, whether the visitor is anonymous, metadata, and an error. See
+[InspectToken](/docs/embedded/inspect-token/).
+
+The error text is sent to the client in the `401` response, so keep it general and log the
+details yourself.
+
+</Tab>
+<Tab value="Server: webhook">
+
+With `SERVER.AUTH.MODE: webhook`, the server posts an `inspect_token` event to your
+backend. This Node.js example verifies the token with
+[jose](https://github.com/panva/jose):
+
+```js title="backend.mjs"
+import { createServer } from 'node:http'
+import { createRemoteJWKSet, jwtVerify } from 'jose'
+
+const jwks = createRemoteJWKSet(new URL(process.env.JWKS_URL))
+
+// Returns the inspect_token answer. Throwing means "reject".
+async function inspectToken({ token }) {
+  if (token === 'Bearer guest') return { user_id: '', is_anonymous: true }
+
+  const jwt = token.replace(/^Bearer /, '')
+  const { payload } = await jwtVerify(jwt, jwks, {
+    issuer: 'https://login.example.com',
+    audience: 'my-app',
+    requiredClaims: ['sub', 'exp'],
+  })
+  return { user_id: payload.sub, is_anonymous: false, metadata: { plan: String(payload.plan ?? '') } }
+}
+
+createServer(async (req, res) => {
+  const chunks = []
+  for await (const chunk of req) chunks.push(chunk)
+  // In production, verify X-Pipewave-Signature over these raw bytes first.
+  const { data, meta } = JSON.parse(Buffer.concat(chunks).toString())
+
+  const reply = (status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+
+  switch (meta.event_type) {
+    case 'inspect_token':
+      try {
+        return reply(200, await inspectToken(data))
+      } catch {
+        return reply(401, { error: 'invalid token' })
+      }
+    case 'handle_message':
+      return reply(200, { output_type: data.input_type, data: data.data }) // echo
+    default:
+      return reply(200, {})
+  }
+}).listen(9000)
+```
+
+The client gets `401` for every failure. A `4xx` answer with an `error` field passes that
+text on to the client. A `5xx` answer, a timeout or an unreachable backend also rejects the
+client, with the text `authentication failed`.
+
+See [webhooks](/docs/server/webhook/) for the signature check and the full event format.
+
+</Tab>
+<Tab value="Server: JWT">
+
+If your login service issues standard JWTs, the server can verify them without calling
+your backend:
+
+```yaml title="config.yaml"
+SERVER:
+  AUTH:
+    MODE: "jwt"
+    JWT:
+      JWKS_URL: "https://login.example.com/.well-known/jwks.json"
+      USER_ID_CLAIM: "sub"
+      METADATA_CLAIMS: ["plan"]
+```
+
+Use `PUBLIC_KEY_PEM_FILE` instead of `JWKS_URL` for a fixed public key. If both are set,
+the server uses `JWKS_URL`. `CALLBACKS.BASE_URL` is still required, because messages and
+connection events go to your backend.
+
+- **Algorithms:** RS256, RS384, RS512, ES256, ES384, ES512 and EdDSA. Tokens signed with a
+  shared secret, such as HS256, are rejected.
+- **Expiry:** a token without `exp` is rejected.
+- **Claims:** the user ID claim must be a non-empty string. Metadata claims that are not
+  strings are skipped.
+- **No anonymous visitors.** Use webhook mode if you need them.
+
+<Callout type="warn" title="Issuer and audience are not checked">
+JWT mode accepts any valid token signed by a key in the set. If that login service also
+issues tokens for your other apps, those tokens work here too. Use webhook mode and check
+`iss` and `aud` yourself when that matters.
+</Callout>
+
+</Tab>
+</Tabs>
+
+## Send the token from the client
+
+All SDK packages take the same option:
+
+```ts title="pipewave-config.ts"
+import { getAccessToken } from './session' // your own code
+
+export const config = {
+  backendEndpoint: 'realtime.example.com', // no https://
+  getAccessToken: async () => getAccessToken(),
+}
+```
+
+Return the token without `Bearer`, because the SDK adds it. If the page and Pipewave are on
+different origins, add the page's origin to
+[`CORS`](/docs/embedded/configuration/#cors), otherwise the browser blocks the token request.
+
+## Refresh expired tokens
+
+The SDK calls `getAccessToken` for each connection attempt, so do the refresh there:
+return the current token while it is valid, and fetch a new one when it is about to expire.
+[Expired tokens](/docs/sdk/errors-and-reconnection/#expired-tokens) has code you can copy.
+
+- **Open WebSockets stay open when the token expires.** The token is checked only while
+  connecting.
+- **On long polling, an expired token suspends the client** at its next request, because
+  every request is checked.
+- **A rejected token always ends in `SUSPEND`.** The client does not retry by itself. Add
+  the [reconnect banner](/docs/sdk/errors-and-reconnection/#recommended-reconnect-ui),
+  which does.
+
+## End a session
+
+Closing the connection alone does not keep a user out, because the SDK reconnects. When you
+block a user or revoke a token, do both steps in this order:
+
+1. Make your token check reject the token.
+2. Close the open connections:
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+```go
+if aErr := pw.Services().DisconnectUser(ctx, "alice"); aErr != nil {
+	return aErr
+}
+```
+
+</Tab>
+<Tab value="Server">
+
+```bash
+curl -X DELETE http://localhost:8081/api/v1/sessions/alice \
+  -H "Authorization: Bearer $PIPEWAVE_API_KEY"
+```
+
+</Tab>
+</Tabs>
+
+To close one session instead of all, use
+[`DisconnectSession`](/docs/embedded/module-api/disconnect-session/) or
+`DELETE /api/v1/sessions/{user_id}/{instance_id}`.
+
+**When a user logs out in the browser**, remove the components that use Pipewave, or call
+`disconnect()` in the vanilla client. The connection closes 3 seconds later. When another
+user signs in on the same page, create a new client. In React, put `key={userId}` on
+`PipewaveProvider`.
+
+## Tabs and devices: the instance ID
+
+Pipewave identifies a session by two values: the user ID from your check, and an instance ID
+the client sends as `X-Pipewave-ID`. One user can have many sessions, one for each tab or
+device.
+
+The SDK creates a random instance ID for each page load. To keep the same session after a
+reload, supply your own with
+[`getInstanceID`](/docs/sdk/core/#instance-id), which has code you can copy.
+
+<Callout type="warn" title="Never share an instance ID between tabs">
+Pipewave keeps one connection for each user and instance ID. If two tabs use the same ID,
+each connects, disconnects the other, and the loop repeats about once per second. This
+happens when the ID is stored in `localStorage`, or when the user duplicates a tab that
+keeps it in `sessionStorage`.
+</Callout>
+
+## Anonymous visitors
+
+To let people connect before they sign in, have the client send a fixed value and answer
+that it is anonymous. The value must not be empty: Pipewave rejects a request without an
+`Authorization` header before it reaches your code.
+
+```ts title="Client"
+getAccessToken: async () => session?.accessToken ?? 'guest',
+```
+
+<Tabs items={['Embedded', 'Server: webhook']}>
+<Tab value="Embedded">
+
+Add this at the top of the function that `inspectToken` returns:
+
+```go
+if header == "Bearer guest" {
+	return "", true, nil, nil
+}
+```
+
+</Tab>
+<Tab value="Server: webhook">
+
+Answer the `inspect_token` event with:
+
+```json
+{ "user_id": "", "is_anonymous": true }
+```
+
+</Tab>
+</Tabs>
+
+An anonymous session works differently from a signed-in one:
+
+| | Signed in | Anonymous |
+|---|---|---|
+| User ID in your handlers | From your check | Always empty, even if your check returns one |
+| Instance ID | Chosen by the client | Issued and signed by Pipewave, valid for 6 hours |
+| How to send to it | `SendToUser`, `SendToSession` | [`SendToAnonymous`](/docs/embedded/module-api/send-to-anonymous/), by instance ID or to all |
+| Messages sent while it reconnects | Can be [buffered](/docs/architecture/reconnect-replay/) | Lost |
+| Default message limit | 30 per second for each user, bursts of 60 | 5 per second for each session, bursts of 10 |
+| Push notifications | Yes | No |
+
+The SDK stores the issued ID in memory. The visitor keeps it across reconnects, and gets a
+new one after a page reload. To reply to one visitor, read `auth.InstanceID` in
+`HandleMessage`, or `auth.instance_id` in the webhook.
+
+Set `ANONYMOUS_INSTANCE.SECRET` to the same value on every instance. Otherwise an ID issued
+by one instance is not accepted by another.
+
+When a visitor signs in, the client must reconnect to become that user. Create a new client,
+as described for [logout](#end-a-session).
+
+## Attach data to a session
+
+Your check can also return metadata: a map of strings that arrives with every message as
+`auth.Metadata`, or `auth.metadata` in a webhook. Use it for values you would otherwise look
+up for each message, such as a plan or tenant ID.
+
+On a WebSocket, metadata does not change until the client reconnects, so do not use it for
+permissions that you may need to revoke at once.
+
+Take metadata from the token where you can. Your check also receives the request headers, but
+the SDK's `additionalHeaders` are blocked by the browser when Pipewave is on another origin.
+See [additional headers](/docs/sdk/core/#additional-headers).
+
+## Behind a proxy
+
+Pipewave limits token requests to 5 per second for each IP address, with bursts of 20.
+Behind a proxy, every client seems to have the proxy's address and shares that limit. Set
+`EXTRACT_HEADER.IP_HEADER` to a header that your proxy overwrites, such as `X-Real-IP`.
+Pipewave trusts this header, so clients must not be able to set it themselves.
+
+## Related
+
+- [InspectToken](/docs/embedded/inspect-token/) and [webhooks](/docs/server/webhook/): full
+  reference for each mode
+- [Errors and reconnection](/docs/sdk/errors-and-reconnection/): what the client does when a
+  token is rejected
+- [Troubleshooting](/docs/troubleshooting/): login problems by symptom

@@ -1,12 +1,92 @@
 ---
 title: Server mode
-description: Server mode runs Pipewave as a standalone container that any backend language can integrate with over signed HTTP webhooks and a REST admin API, instead of importing a Go library.
+description: Server mode runs Pipewave as a standalone container for backends in any language. It sends events as signed webhooks and takes commands over a REST API.
 ---
 
-In server mode, `pipewave-server` runs as its own container. Instead of implementing
-Go hooks, your backend receives signed HTTP webhooks for events like authentication and
-incoming messages, and drives Pipewave by calling its REST admin API to send messages,
-disconnect sessions, and check presence.
+In server mode, Pipewave runs as its own container, `pipewave-server`. Clients connect to it
+directly. It asks your backend about tokens and messages with signed webhooks, and your
+backend sends messages with a REST API. Your backend can use any language that speaks HTTP.
 
-This mode is the right fit when your backend is not written in Go, or when you want to
-scale the real-time messaging layer independently of your application servers.
+<Mermaid chart={`graph LR
+  B[Browsers] -- "WebSocket or long polling" --> LB[Proxy with TLS]
+  LB -- "port 8080" --> P[pipewave-server]
+  P -- "signed webhooks" --> A[Your backend]
+  A -- "REST API, port 8081" --> P
+  P --> D[(PostgreSQL)]
+  P --> V[(Valkey)]`} />
+
+It fits when your backend is not written in Go, when several services send messages, or when
+connections should stay open while you deploy your backend. For a single Go service,
+[embedded mode](/docs/modes/embedded-mode/) needs one process less.
+
+## The parts you write
+
+**One webhook endpoint.** Pipewave posts every event to the same URL. Three of them wait for
+your answer:
+
+| Event | Your answer |
+|---|---|
+| `inspect_token` | Which user is this? Not sent if the server [checks JWTs itself](/docs/guides/authentication/) |
+| `on_new_connection` | Any 2xx lets the client in. Enforce bans in `inspect_token`, because a rejected long-polling client [can get in on its next poll](/docs/server/webhook/#on_new_connection) |
+| `handle_message` | An optional reply for the client |
+
+Others, such as `on_close_connection`, only inform you. [Webhooks](/docs/server/webhook/) has
+all payloads and shows how to check the signature.
+
+**Calls to the REST API.** Send a message from any service that has an API key:
+
+```bash
+curl -X POST http://localhost:8081/api/v1/messages/user \
+  -H "Authorization: Bearer $PIPEWAVE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"alice","msg_type":"ORDER_UPDATE","payload":"eyJpZCI6MTIzNH0="}'
+```
+
+`payload` is base64, here for `{"id":1234}`. The
+[REST admin API](/docs/server/rest-admin-api/) also broadcasts, checks presence and
+disconnects users.
+
+## Two ports
+
+| Port | For | Expose to the internet |
+|---|---|---|
+| `8080` (`SERVER.CLIENT_ADDR`) | Clients: connections, long polling, push device registration | Yes, through a proxy with TLS |
+| `8081` (`SERVER.ADMIN_ADDR`) | Your backend: REST API and `/healthz` | **No.** An API key can send as anyone |
+
+With `METRICS.ENABLED`, a third port, `9090`, serves Prometheus metrics without a password.
+Keep it private too.
+
+## When your backend is slow or down
+
+- **New connections are refused** while `inspect_token` or `on_new_connection` fails.
+- **Open WebSocket connections stay open**, and the REST API still delivers messages.
+- **Client messages get an error** when `handle_message` times out (5 seconds by default) or
+  fails.
+- **Long-polling clients are affected at once**, because their token is checked on every
+  request. JWT mode avoids that.
+- **After five failures in a row**, Pipewave stops calling for 10 seconds and fails these
+  requests immediately.
+- **Informational events are retried from memory**, six attempts by default. They are lost if
+  the server restarts. If you need them stored, use [NATS JetStream](/docs/server/pubsub/).
+
+Every client message in `sync` mode is one HTTP request to your backend, so plan its capacity
+for that. If clients only listen, set `CALLBACKS.HANDLE_MESSAGE.MODE: disabled`.
+
+## Good to know
+
+- There is no published image yet. [Build it](/docs/getting-started/installation/#backend)
+  from the repository with one command.
+- `on_close_connection` is not sent for clients on long polling. Use the presence endpoints if
+  you need to know whether a user is online.
+- Configuration comes from YAML files. To change values per environment, pass several files:
+  `-config base.yaml,production.yaml`. Later files win.
+- All replicas need the same signing key file and the same `ANONYMOUS_INSTANCE.SECRET`.
+- Long polling needs [sticky sessions](/docs/guides/sticky-sessions/) with several replicas.
+  WebSocket does not.
+
+## Next
+
+- [Quickstart: server mode](/docs/getting-started/quickstart-server/)
+- [Server overview](/docs/server/overview/) and [Configuration](/docs/server/configuration/)
+- [Deployment](/docs/server/deployment/)
+- [Compare both modes](/docs/modes/choosing-a-mode/)

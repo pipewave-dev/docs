@@ -1,0 +1,222 @@
+---
+title: "Example: echo with pipewave-server"
+description: The echo application in server mode. pipewave-server runs in Docker and calls a small Node.js backend over signed webhooks, so no Go code is needed.
+---
+
+This is the [echo example](/docs/examples/echo/) without Go. Pipewave runs as its own
+container, and a Node.js backend of about 80 lines answers its webhooks. The React client is
+the same; only its endpoint differs.
+
+<Mermaid chart={`sequenceDiagram
+  participant B as Browser
+  participant P as pipewave-server
+  participant A as Node.js backend
+  B->>P: connect with a token
+  P->>A: inspect_token
+  A-->>P: user_id
+  B->>P: ECHO_REQ
+  P->>A: handle_message
+  A-->>P: ECHO_RES
+  P-->>B: ECHO_RES`} />
+
+Source: [pw-server-example/01-echo](https://github.com/pipewave-dev/example/tree/main/pw-server-example/01-echo)
+
+## Run it
+
+Ports 8080, 8081 and 9000 must be free. In the
+[example repository](/docs/examples/#get-the-code), use three terminals:
+
+```bash
+cd pw-server-example/01-echo/infra
+docker compose up -d --wait   # pipewave-server, PostgreSQL and Valkey
+```
+
+```bash
+cd pw-server-example/01-echo/backend
+pnpm install
+pnpm dev
+```
+
+```bash
+cd pw-server-example/01-echo/frontend
+pnpm install
+pnpm dev
+```
+
+Open the printed URL, type a message and press Enter. You see `Got [hello] at 09:05:03`. The
+backend logs `inspect_token` when you connect and `handle_message` for every message.
+
+<Callout type="warn" title="Not authentication">
+The examples take the access token as the user name, so anyone can be anyone. Replace that
+check before you use the code. See [Authentication](/docs/guides/authentication/).
+</Callout>
+
+### The server image
+
+There is no published image yet. The first `docker compose up` builds one from the Go
+repository, which takes a few minutes. This command does the same:
+
+```bash
+docker build -t %SERVER_IMAGE% "https://github.com/pipewave-dev/go-pkg.git#%GO_VERSION%"
+```
+
+## The webhook endpoint
+
+pipewave-server sends every event to one URL. The body has two parts: `data` depends on the
+event, `meta` holds its type, id and time.
+
+### Verify first
+
+The signature covers the raw bytes of the body, so read the body before any JSON parsing:
+
+```ts title="backend/src/index.ts"
+app.post("/pipewave/callback", express.raw({ type: "*/*", limit: "2mb" }), (req, res) => {
+  // 1. Accept only requests signed by pipewave-server, and only recent ones.
+  if (!verifySignature(publicKey, req.body, req.header("X-Pipewave-Signature") ?? "")) {
+    res.status(401).json({ error: "bad signature" });
+    return;
+  }
+  const { data, meta } = JSON.parse(req.body.toString());
+  if (Date.now() - meta.sent_at > MAX_AGE_MS) {
+    res.status(401).json({ error: "request too old" });
+    return;
+  }
+  console.log(meta.event_type, meta.id);
+```
+
+`verifySignature` uses the Ed25519 support built into Node.js. The backend reads the public
+key once at startup from the admin API:
+
+```ts title="backend/src/verify.ts"
+import { createPublicKey, verify } from "node:crypto";
+
+// Node imports Ed25519 keys as SPKI. This is the fixed SPKI header (RFC 8410) that
+// goes in front of the 32 raw key bytes.
+const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+/** Checks the X-Pipewave-Signature header against the raw request body. */
+export function verifySignature(publicKeyB64: string, body: Buffer, signatureB64: string): boolean {
+  try {
+    const key = createPublicKey({
+      key: Buffer.concat([SPKI_PREFIX, Buffer.from(publicKeyB64, "base64")]),
+      format: "der",
+      type: "spki",
+    });
+    return verify(null, body, key, Buffer.from(signatureB64, "base64"));
+  } catch {
+    return false; // malformed key or signature
+  }
+}
+
+/** Reads the public key from the admin API, waiting until pipewave-server is up. */
+export async function fetchPublicKey(adminUrl: string, apiKey: string): Promise<string> {
+  for (;;) {
+    try {
+      const res = await fetch(`${adminUrl}/api/v1/webhook/public-key`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as { public_key_in_base64: string };
+      return body.public_key_in_base64;
+    } catch (error) {
+      console.log(`waiting for pipewave-server at ${adminUrl}: ${error}`);
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
+}
+```
+
+[Webhooks](/docs/server/webhook/) has the same check in other languages.
+
+### Then handle the event
+
+```ts title="backend/src/index.ts"
+switch (meta.event_type) {
+  case "inspect_token": {
+    // Who is connecting? THIS IS NOT AUTHENTICATION: the token is the user name, so
+    // anyone can be anyone. A real application verifies the token here.
+    const userId = data.token.replace(/^Bearer /, "").trim();
+    if (!userId) {
+      res.status(401).json({ error: "missing token" });
+      return;
+    }
+    res.json({ user_id: userId, is_anonymous: false });
+    return;
+  }
+
+  case "handle_message": {
+    if (data.input_type !== "ECHO_REQ") {
+      // The error text of a 4xx response reaches the client.
+      res.status(400).json({ error: `unsupported message type: ${data.input_type}` });
+      return;
+    }
+    // Payloads are base64 in JSON. The bytes inside are yours, here plain text.
+    const message = Buffer.from(data.data, "base64").toString();
+    const reply = echoReply(message, new Date());
+    res.json({ output_type: "ECHO_RES", data: Buffer.from(reply).toString("base64") });
+    return;
+  }
+
+  default:
+    // on_new_connection: any 2xx admits the connection. Other events: 2xx means
+    // received, anything else makes pipewave-server retry.
+    res.status(200).end();
+}
+```
+
+Answering with a 4xx status and an `error` text rejects a client on purpose, and the client
+sees that text. Any other failure gives the client a generic message.
+
+## The server configuration
+
+```yaml title="infra/server-config.yaml"
+# Only settings without a usable default are listed. Host names are the service names
+# in docker-compose.yml. All secrets are for local development only.
+INFO:
+  ENV: "development"
+
+AUTO_MIGRATION: true # create the tables on first start
+
+ANONYMOUS_INSTANCE:
+  SECRET: "dev-only-secret" # same value on every replica
+
+CORS:
+  ENABLED: true
+  REGEX_ORIGINS: ['http://localhost:\d+'] # the Vite dev server
+
+VALKEY:
+  PRIMARY_ADDRESS: "valkey:6379"
+  REPLICA_ADDRESS: "valkey:6379"
+  PASSWORD: "veryStrongP@ssw0rd"
+
+POSTGRES:
+  HOST: "postgres"
+  PORT: 5432
+  DB_NAME: "postgres"
+  USER: "postgres"
+  PASSWORD: "postgres"
+  SSL_MODE: "disable"
+
+SERVER:
+  API_KEYS: ["dev-only-api-key"] # the backend sends it to the admin API
+  AUTH:
+    MODE: "webhook" # ask the backend who is connecting (inspect_token)
+  CALLBACKS:
+    BASE_URL: "http://host.docker.internal:9000/pipewave/callback"
+    SIGNATURE:
+      SIGNING_KEY_FILE: "/home/nonroot/webhook_ed25519.key" # created on first start
+```
+
+Two details in `infra/docker-compose.yml` are easy to miss in your own setup:
+
+- `working_dir: /` lets you mount the configuration file once. The server resolves its path
+  in two ways, and both lead to the same file only from the root directory. See
+  [Deployment](/docs/server/deployment/).
+- A volume keeps the signing key. Without it, every new container creates another key, and
+  your backend rejects the webhooks until it loads the new one.
+
+## Next
+
+- [Hooks demo with pipewave-server](/docs/examples/hooks-server/): push messages from the backend
+- [Webhooks](/docs/server/webhook/): every event, retries and failure rules
+- [Server configuration](/docs/server/configuration/)

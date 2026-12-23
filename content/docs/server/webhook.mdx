@@ -1,135 +1,539 @@
 ---
-title: "Webhooks: body schema and semantics"
-description: pipewave-server notifies your backend of events like authentication and incoming messages through signed HTTP callbacks posted to a single configured base URL.
+title: "Webhooks"
+description: The HTTP callback contract of pipewave-server, with the payload and response of every event, Ed25519 verification in Node.js and Python, timeouts, retries and failure behaviour.
 ---
 
-In server mode, Pipewave calls your backend over HTTP instead of invoking in-process Go
-hooks. Every event posts to the same configured base URL, with the specific event type
-carried in the envelope so your receiver can dispatch on it.
+In server mode Pipewave asks your backend questions over HTTP: who owns this token, may this
+connection open, what is the reply to this message. Every callback is a signed JSON `POST` to one
+URL, `SERVER.CALLBACKS.BASE_URL`, and `meta.event_type` tells you which question it is. To
+integrate, you write one HTTP handler in any language.
 
-This page documents the callback envelope shape, the Ed25519 request-signing scheme
-used to verify each callback, and the payload for each event type.
+Your handler has to do four things:
 
-## Envelope and security
+1. Verify the signature over the raw request body.
+2. Reject envelopes that are too old.
+3. Answer the synchronous events, because a client is waiting for them.
+4. Return any 2xx for everything else, including event types you do not know.
 
-Every callback posts the same envelope shape, switching on `meta.event_type`:
+## A complete receiver
+
+Both programs implement the whole contract. Save one, then start it with the server's public key,
+which you get [from the admin API](#get-the-public-key).
+
+<Tabs items={['Node.js', 'Python']}>
+<Tab value="Node.js">
+
+No dependencies.
+
+```js title="receiver.mjs"
+import { createServer } from 'node:http';
+import { createPublicKey, verify } from 'node:crypto';
+
+// Comma-separated so that two keys can be active while you rotate.
+const publicKeys = process.env.PIPEWAVE_PUBLIC_KEYS.split(',').map((base64) =>
+  createPublicKey({
+    format: 'jwk',
+    key: {
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: Buffer.from(base64, 'base64').toString('base64url'),
+    },
+  }),
+);
+
+const MAX_AGE_MS = 5 * 60 * 1000;
+const seen = new Set(); // use Redis or a unique database key in production
+
+function verifySignature(rawBody, header) {
+  const signature = Buffer.from(header ?? '', 'base64');
+  return (
+    signature.length === 64 &&
+    publicKeys.some((key) => verify(null, rawBody, key, signature))
+  );
+}
+
+// Replace with your own session or token lookup.
+const users = { 'alice-token': 'alice', 'bob-token': 'bob' };
+
+const handlers = {
+  inspect_token({ token }) {
+    const value = token.replace(/^Bearer /, '');
+    if (value === 'guest') return { user_id: '', is_anonymous: true, metadata: {} };
+    const userId = users[value];
+    if (!userId) return [401, { error: 'Your session has expired' }];
+    return { user_id: userId, is_anonymous: false, metadata: { plan: 'free' } };
+  },
+
+  on_new_connection({ auth }) {
+    if (auth.user_id === 'bob') return [403, { error: 'This account is suspended' }];
+    return {};
+  },
+
+  handle_message({ auth, input_type, data }) {
+    const text = Buffer.from(data ?? '', 'base64').toString('utf8');
+    const reply = `${auth.user_id || 'guest'} said: ${text}`;
+    return {
+      output_type: `${input_type}_REPLY`,
+      data: Buffer.from(reply).toString('base64'),
+    };
+  },
+
+  ping: () => ({}),
+};
+
+function handleAsyncEvent({ data, meta }) {
+  if (seen.has(meta.id)) return; // a retry of an event you already processed
+  seen.add(meta.id);
+  console.log(meta.event_type, JSON.stringify(data));
+}
+
+createServer(async (req, res) => {
+  const send = (status, body) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const rawBody = Buffer.concat(chunks); // verify these bytes, before JSON.parse
+
+  if (!verifySignature(rawBody, req.headers['x-pipewave-signature'])) {
+    return send(401, {});
+  }
+  const envelope = JSON.parse(rawBody.toString('utf8'));
+  if (Date.now() - envelope.meta.sent_at > MAX_AGE_MS) return send(401, {});
+
+  const handler = handlers[envelope.meta.event_type];
+  if (!handler) {
+    handleAsyncEvent(envelope);
+    return send(200, {});
+  }
+  const result = handler(envelope.data);
+  return Array.isArray(result) ? send(...result) : send(200, result);
+}).listen(Number(process.env.PORT ?? 9000));
+```
+
+```bash
+PIPEWAVE_PUBLIC_KEYS="<public key>" node receiver.mjs
+```
+
+</Tab>
+<Tab value="Python">
+
+Needs Python 3.10 or newer and `pip install flask cryptography`.
+
+```python title="receiver.py"
+import base64
+import json
+import os
+import time
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from flask import Flask, jsonify, request
+
+# Comma-separated so that two keys can be active while you rotate.
+PUBLIC_KEYS = [
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(value))
+    for value in os.environ["PIPEWAVE_PUBLIC_KEYS"].split(",")
+]
+MAX_AGE_MS = 5 * 60 * 1000
+USERS = {"alice-token": "alice", "bob-token": "bob"}  # replace with your own lookup
+
+app = Flask(__name__)
+seen = set()  # use Redis or a unique database key in production
+
+
+def verify_signature(raw_body: bytes, header: str | None) -> bool:
+    try:
+        signature = base64.b64decode(header or "", validate=True)
+    except ValueError:
+        return False
+    for key in PUBLIC_KEYS:
+        try:
+            key.verify(signature, raw_body)
+            return True
+        except InvalidSignature:
+            continue
+    return False
+
+
+def inspect_token(data):
+    token = data["token"].removeprefix("Bearer ")
+    if token == "guest":
+        return {"user_id": "", "is_anonymous": True, "metadata": {}}, 200
+    user_id = USERS.get(token)
+    if user_id is None:
+        return {"error": "Your session has expired"}, 401
+    return {"user_id": user_id, "is_anonymous": False, "metadata": {"plan": "free"}}, 200
+
+
+def on_new_connection(data):
+    if data["auth"]["user_id"] == "bob":
+        return {"error": "This account is suspended"}, 403
+    return {}, 200
+
+
+def handle_message(data):
+    text = base64.b64decode(data["data"] or "").decode()
+    reply = f"{data['auth']['user_id'] or 'guest'} said: {text}"
+    return {
+        "output_type": f"{data['input_type']}_REPLY",
+        "data": base64.b64encode(reply.encode()).decode(),
+    }, 200
+
+
+HANDLERS = {
+    "inspect_token": inspect_token,
+    "on_new_connection": on_new_connection,
+    "handle_message": handle_message,
+    "ping": lambda data: ({}, 200),
+}
+
+
+def handle_async_event(data, meta):
+    if meta["id"] in seen:  # a retry of an event you already processed
+        return
+    seen.add(meta["id"])
+    print(meta["event_type"], json.dumps(data), flush=True)
+
+
+@app.post("/pipewave/callback")
+@app.post("/pipewave/callback/pipewave/ping")
+def callback():
+    raw_body = request.get_data()  # verify these bytes, before parsing JSON
+    if not verify_signature(raw_body, request.headers.get("X-Pipewave-Signature")):
+        return jsonify({}), 401
+    envelope = json.loads(raw_body)
+    meta = envelope["meta"]
+    if time.time() * 1000 - meta["sent_at"] > MAX_AGE_MS:
+        return jsonify({}), 401
+
+    handler = HANDLERS.get(meta["event_type"])
+    if handler is None:
+        handle_async_event(envelope["data"], meta)
+        return jsonify({}), 200
+    body, status = handler(envelope["data"])
+    return jsonify(body), status
+```
+
+```bash
+PIPEWAVE_PUBLIC_KEYS="<public key>" flask --app receiver run -p 9000
+```
+
+</Tab>
+</Tabs>
+
+### Get the public key
+
+Ask the admin API of a running server:
+
+```bash
+curl -s http://localhost:8081/api/v1/webhook/public-key \
+  -H "Authorization: Bearer change-me-123"
+# {"alg":"Ed25519","public_key_in_base64":"yaU4mg63UQw6Z9bE0dCvZqRLiTqhsvy6X7AN0xkNZ2g="}
+```
+
+Then connect with any [client SDK](/docs/sdk/choosing-a-package/), using `alice-token` as the access
+token. The [server-mode echo example](/docs/examples/echo-server/) has a frontend ready to run.
+
+<Callout type="info" title="Store the key in your backend's configuration">
+If the receiver fetches the key when it starts, and the server pings the receiver when it starts,
+each waits for the other. Create the key before the first deployment instead, as shown in
+[Deployment](/docs/server/deployment/#create-the-signing-key).
+</Callout>
+
+## Envelope
 
 ```json
 {
-  "data": { "...": "event-specific" },
-  "meta": { "sent_at": 1737100000000, "id": "cb_...", "event_type": "..." }
+  "data": {},
+  "meta": {
+    "sent_at": 1797930586732,
+    "id": "cb_GEaKt0CoLl5clRkbHZr5P",
+    "event_type": "inspect_token"
+  }
 }
 ```
 
-`meta.sent_at` is a Unix-millisecond timestamp and `meta.id` is the idempotency key
-(prefixed `cb_`); retries of an async event reuse the same `id`, so dedupe on it.
-
-- **`X-Pipewave-Signature` header** — base64 Ed25519 signature over the raw request
-  body. Fetch the public key once from `GET /api/v1/webhook/public-key` →
-  `{"alg":"Ed25519","public_key_in_base64":"..."}`, then verify every callback. The
-  header is present whenever signing is enabled (the default); with
-  [`SIGNATURE.MODE: disabled`](/docs/server/configuration/) it is not sent at all, and
-  the public-key endpoint returns 404.
-- **Replay protection** — reject envelopes whose `meta.sent_at` is too old (recommend
-  5 minutes).
-- **Idempotency** — `meta.id` is the idempotency key; retries of an async event reuse
-  the same id, so dedupe on it.
-
-## Class 1 — synchronous callbacks
-
-Pipewave blocks on your HTTP response.
-
-| `event_type` | `data` | expected 2xx response body |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `inspect_token` | `{"token","headers"}` — `token` is the raw `Authorization` header value (`Bearer` prefix included; strip it yourself) | `{"user_id","is_anonymous","metadata"}` |
-| `handle_message` (sync mode) | `{"auth":{"user_id","instance_id","metadata"},"input_type","data"(base64)}` | `{"output_type","data"(base64)}` — empty `output_type` means no reply frame |
-| `on_new_connection` | `{"auth"}` | any 2xx admits; non-2xx rejects |
+| `data` | object | Event payload, described per event below |
+| `meta.sent_at` | integer | Unix time in milliseconds when this attempt was sent |
+| `meta.id` | string | Callback id, `cb_` plus 21 characters. Retries of the same event reuse it |
+| `meta.event_type` | string | One of the event types on this page |
 
-**Failure semantics:**
+The request has `Content-Type: application/json` and, unless signing is disabled,
+`X-Pipewave-Signature`. Message bodies travel as standard base64, because Pipewave treats them as
+opaque bytes. Responses are read up to 1 MiB.
 
-- **Fail closed** — any failure of `inspect_token` / `on_new_connection` (timeout, 5xx,
-  transport error, open breaker) rejects the client. `handle_message` failures become
-  an error frame to the client.
-- **Deliberate rejection** — respond `4xx` with `{"error":"your message"}`; that
-  message is surfaced to the end client verbatim. Everything else is sanitized
-  (clients see only generic `authentication failed` / `connection rejected` /
-  `upstream error`); full detail goes to the server log.
-- A `200` `inspect_token` response with empty `user_id` and `is_anonymous: false` is
-  treated as a failure (fail closed).
-- **Circuit breaker** — after `BREAKER.THRESHOLD` consecutive transport/5xx failures
-  (default `5`) the breaker opens for `BREAKER.COOLDOWN` (default `10s`); while open,
-  sync callbacks fast-fail without reaching your backend. After the cooldown every
-  request is allowed through again, and the first success resets the failure count.
-  `4xx` responses count as backend-alive and reset the breaker.
-- **Bounded retry on sync callbacks** — a client is waiting, so retries are
-  deliberately conservative. By default `SYNC_RETRY.MAX` is `1` (a single attempt, no
-  retry). Raising it retries transport errors and 5xx only, spaced by
-  `SYNC_RETRY.BACKOFF`, reusing the same callback id so your receiver can deduplicate.
-  A `4xx` is treated as a deliberate rejection and never retried.
+Several events carry an `auth` object:
 
-### JWT mode (alternative to `inspect_token`)
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `auth.user_id` | string | The id you returned from `inspect_token`. Empty for an anonymous session |
+| `auth.instance_id` | string | The client instance, normally one browser tab. For an anonymous session it is issued by the server |
+| `auth.metadata` | object of strings | The metadata you returned from `inspect_token`. Left out when there is none |
 
-Set `AUTH.MODE: jwt` and pipewave verifies tokens locally (JWKS URL or static PEM;
-algorithms restricted to RS\*/ES\*/EdDSA; `exp` required) — no callback round-trip per
-connection, and `inspect_token` is never sent. JWT mode never produces anonymous
-connections.
+## Verify the signature
 
-## `handle_message` modes
+`X-Pipewave-Signature` is the standard base64 encoding of an Ed25519 signature over the exact bytes
+of the request body. Three rules cover most mistakes:
 
-|                 | `sync` (default)                          | `forward`                                      | `disabled`            |
-| --------------- | ------------------------------------------ | ----------------------------------------------- | --------------------- |
-| Delivery        | blocking POST, response = reply frame     | async `message_received` event (at-least-once)  | dropped               |
-| Client latency  | +1 HTTP round-trip                        | none added                                      | none                  |
-| Reply           | automatic (`output_type`/`data`)          | your backend pushes via REST when it wants      | none                  |
-| Guarantee       | per-connection order, exactly one attempt | retries may reorder; dedupe on `meta.id`        | —                     |
-| Fit             | RPC-style flows the client awaits         | telemetry, chat-style ingest                    | server-push-only apps |
+- **Verify the raw body, before parsing.** Parsing and re-serialising changes the bytes. With
+  Express, use `express.raw({ type: 'application/json' })` on this route.
+- **Check the age.** The signature covers `meta.sent_at`, so an old envelope cannot be given a new
+  time. Five minutes is a reasonable limit, and retries get a fresh `sent_at`.
+- **Deduplicate on `meta.id`** before side effects. Within the age limit a captured request can still
+  be replayed, and a retry can repeat an event that you already processed.
 
-## Class 2 — asynchronous events
+To port the check to another language, test it against this vector. The key is for tests only.
 
-Fire-and-forget, retried. Event types: `on_new_connection_established`,
-`on_close_connection`, `on_read_error`, `on_write_error` (`data`: `{"auth"}` or
-`{"auth","error"}`), and `message_received` (forward mode). Respond any 2xx to
-acknowledge.
+```text
+public key  A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
+body        {"data":{},"meta":{"sent_at":1737100000000,"id":"cb_test","event_type":"ping"}}
+signature   2OE39q05SfrNf1qlEB2/zvVyLd9ypFY51e6kW0fKm3bHrkrqOwK0yFJGrMC7hLLMFriyEmfe9VVKA7HUEt/WCQ==
+```
 
-Delivery is at-least-once from an in-memory queue: backoff `1s, 5s, 30s, 2m, 10m` (the
-last value repeats) up to `ASYNC_RETRY_MAX` attempts, then the event is dropped with a
-warning log. Events are lost on container crash — by design — so treat presence truth
-as `CheckOnline` / `GetUserSessions` (see [REST admin API](/docs/server/rest-admin-api/)),
-not events.
+The body has no trailing newline. The signature must verify, and it must fail once you change any
+byte of the body.
 
-### Dispatcher bounds
+`SIGNATURE.MODE: disabled` removes the header, and your backend then has no way to authenticate
+callbacks. Use it only when the network already does that, for example with mTLS.
 
-Two limits are fixed in code, not configurable, and both matter when sizing
-throughput:
+## Synchronous events
 
-| Bound | Value | Behavior at the limit |
-|---|---|---|
-| Queue depth | `1024` events | `Emit` drops the event with a warning log rather than blocking |
-| Async POST timeout | `10s` | independent of `SYNC_TIMEOUT` |
+A client waits while your backend answers. These events always use HTTP, also when the
+[pubsub transport](/docs/server/pubsub/) is enabled.
 
-The queue is deliberately non-blocking because WebSocket hot paths call `Emit`. If your
-receiver is slower than your event rate, you lose events silently apart from the log
-line — watch for `async queue full` warnings.
+| Event | Sent when | Timeout |
+| --- | --- | --- |
+| `inspect_token` | A client asks for a connection token, on **every** long-polling request, and on device registration | `SYNC_TIMEOUT`, 3 s |
+| `on_new_connection` | A WebSocket or long-polling session opens | `SYNC_TIMEOUT`, 3 s |
+| `handle_message` | A client sends a message, in `sync` mode | `HANDLE_MESSAGE.TIMEOUT`, 5 s |
 
-## Class 3 — the `ping` event
+### `inspect_token`
 
-`ping` is the ninth event type and behaves unlike the other eight.
+Identifies the caller. Not sent when `AUTH.MODE` is `jwt`.
 
-- It is not sent to `BASE_URL`. It POSTs to `BASE_URL` + `PING.PATH`, built by string
-  concatenation, not URL joining. With the defaults,
-  `http://host/pipewave/callback` + `/pipewave/ping` yields:
+```json title="data"
+{
+  "token": "Bearer alice-token",
+  "headers": {
+    "Authorization": ["Bearer alice-token"],
+    "User-Agent": ["Mozilla/5.0"],
+    "X-Pipewave-Id": ["tab-1"]
+  }
+}
+```
 
-  ```
-  http://host/pipewave/callback/pipewave/ping
-  ```
+```json title="response"
+{ "user_id": "alice", "is_anonymous": false, "metadata": { "plan": "free" } }
+```
 
-  That is almost certainly not the route you intended. Set `PING.PATH` with the
-  concatenation in mind, or point `BASE_URL` at a prefix rather than a full route.
+| Response field | Type | Meaning |
+| --- | --- | --- |
+| `user_id` | string | Required unless `is_anonymous` is true. A 200 without it is treated as a failed login |
+| `is_anonymous` | boolean | Accept the caller as an anonymous session. `user_id` is then ignored |
+| `metadata` | object of strings | Optional. Copied into `auth` on later events |
 
-- The envelope carries `data: {}` and is signed like any other callback.
-- Enabled by `CALLBACKS.PING.ENABLED`, which is `false` by default.
+- `token` is the raw `Authorization` header. The SDKs send `Bearer <token>`, so strip the prefix.
+- A request without that header gets 401 before your backend is called. To allow visitors who are
+  not logged in, let the client send a fixed value such as `guest` and answer
+  `{"is_anonymous": true}`.
+- `headers` maps each request header to a **list** of values, with Go capitalisation such as
+  `X-Pipewave-Id`. While `EXTRACT_HEADER.TRACE_ID_HEADER` is not set, it also contains an entry whose
+  name is an empty string, which you can ignore.
+- A long-polling client triggers this event on each poll and each send. Cache the lookup, or use
+  [JWT mode](#jwt-mode).
 
-If ping is enabled, your receiver must handle a `POST` at that concatenated path —
-enabling it without a matching route makes the boot check fail, and boot failure is
-fatal (see [Configuration](/docs/server/configuration/) and
-[Deployment](/docs/server/deployment/)).
+### `on_new_connection`
+
+Admits or rejects a session that `inspect_token` has already identified. Use it for rules such as
+"suspended account".
+
+```json title="data"
+{
+  "auth": { "user_id": "alice", "instance_id": "tab-1", "metadata": { "plan": "free" } }
+}
+```
+
+Any 2xx admits the session, and the body is ignored. Anything else rejects it, but a rejected
+long-polling client can get in when it polls again.
+
+<Callout type="warn" title="Enforce bans in inspect_token">
+A WebSocket is already open when this event is sent, and messages from the client can reach
+`handle_message` before your answer does. A rejected WebSocket client sees its connection close
+without a reason, while a long-polling client gets a 500 with your error text. A rejected WebSocket
+also produces an `on_close_connection` event.
+
+The session of a rejected long-polling client may already be registered, and then its next poll is
+served without asking you again. `inspect_token` runs on every poll, so rules that must hold belong
+there. In JWT mode that is not possible: stop issuing tokens to the user and keep them short-lived.
+</Callout>
+
+### `handle_message`
+
+Delivers a client message and returns the reply.
+
+```json title="data"
+{
+  "auth": { "user_id": "alice", "instance_id": "tab-1", "metadata": { "plan": "free" } },
+  "input_type": "CHAT",
+  "data": "aGVsbG8="
+}
+```
+
+```json title="response"
+{ "output_type": "CHAT_REPLY", "data": "YWxpY2Ugc2FpZDogaGVsbG8=" }
+```
+
+| Response field | Type | Meaning |
+| --- | --- | --- |
+| `output_type` | string | Message type of the reply. Leave it empty or out to send no reply |
+| `data` | base64 string | Reply payload |
+
+The reply goes only to the session that sent the message. To reach anyone else, call the
+[admin API](/docs/server/rest-admin-api/).
+
+### Choose how messages are delivered
+
+`CALLBACKS.HANDLE_MESSAGE.MODE` has three values:
+
+| | `sync` (default) | `forward` | `disabled` |
+| --- | --- | --- | --- |
+| Event | `handle_message` | `message_received`, asynchronous | none, messages are dropped |
+| Reply | Your HTTP response | Send one through the admin API | none |
+| If your backend fails | The client gets an error for that message | Retried, then dropped. The client is not told | n/a |
+| Fits | Request and reply | Ingest, telemetry, chat with a queue | Server-to-client push only |
+
+### Reject with a message
+
+Answer with a 4xx status and a JSON `error` string to tell the client why:
+
+```json
+{ "error": "Your session has expired" }
+```
+
+That text reaches the client unchanged, so keep internal details out of it. Every other failure is
+replaced by a generic text, and the details go to the server log.
+
+| Your backend | `inspect_token` | `on_new_connection` | `handle_message` |
+| --- | --- | --- | --- |
+| 4xx with `error` | 401, your text | Rejected, your text on long polling only | Error reply, your text |
+| 4xx without `error` | 401 `inspect_token rejected` | Rejected | Error reply, `handle_message rejected` |
+| 5xx, timeout, no connection, open breaker, invalid JSON | 401 `authentication failed` | Rejected | Error reply, `upstream error` |
+
+Pipewave **fails closed**: if your backend is down, nobody can log in or open a new connection.
+WebSocket sessions that are already open stay open.
+
+### Retries and the circuit breaker
+
+- **Retries.** By default a synchronous event is tried once. `SYNC_RETRY.MAX` sets the total number
+  of attempts and `SYNC_RETRY.BACKOFF` the pause between them. Only transport errors, timeouts and
+  5xx are retried, and all attempts share one `meta.id`. The timeout applies per attempt, so three
+  attempts with a 3 s timeout can hold a client for more than 9 s.
+- **Breaker.** After `BREAKER.THRESHOLD` failures in a row (5), synchronous events fail at once for
+  `BREAKER.COOLDOWN` (10 s) without a request to your backend. After that, requests go through again
+  and the first success closes it. A 4xx counts as a success, because your backend answered.
+
+All synchronous events share one breaker. If only `handle_message` returns 5xx, enough of those in a
+row also block logins until the cooldown ends.
+
+## Asynchronous events
+
+These events inform you after the fact. Nobody waits, and any 2xx acknowledges them.
+
+| Event | `data` | Sent when |
+| --- | --- | --- |
+| `on_new_connection_established` | `{"auth"}` | `on_new_connection` admitted a session |
+| `on_close_connection` | `{"auth"}` | A WebSocket connection closed. It can be sent more than once for one connection, with different `id` values. **Not sent for long polling** |
+| `on_read_error` | `{"auth", "error"}` | Reading from a WebSocket failed |
+| `on_write_error` | `{"auth", "error"}` | Writing to a WebSocket failed |
+| `message_received` | Same as `handle_message` | A client sent a message in `forward` mode |
+
+```json title="on_close_connection"
+{
+  "data": {
+    "auth": { "user_id": "alice", "instance_id": "tab-1", "metadata": { "plan": "free" } }
+  },
+  "meta": {
+    "sent_at": 1797930588952,
+    "id": "cb_R5vmV1Whu4w0axC90PKI0",
+    "event_type": "on_close_connection"
+  }
+}
+```
+
+`error` is a free-form string for logs. Do not match on its text.
+
+### Delivery
+
+- Each POST has a fixed 10 s timeout, and one worker delivers events one at a time. Acknowledge
+  first and do slow work afterwards, or a slow handler delays every later event.
+- **Every** status outside 2xx is retried, 4xx included. The schedule is `ASYNC_BACKOFF`: 1 s, 5 s,
+  30 s, 2 min, 10 min, with the last value repeating. After `ASYNC_RETRY_MAX` attempts (6) the event
+  is dropped and logged.
+- A retried event arrives after newer ones, so order is not guaranteed.
+- The queue holds 1024 events in memory. When it is full, new events are dropped and the log shows
+  `async queue full, dropping event`.
+
+Delivery is therefore best effort: events are lost when the queue overflows, when retries run out
+and when the server restarts or crashes. Do not derive presence from these events. Ask
+[the admin API](/docs/server/rest-admin-api/#check-presence) instead. If each event matters, use the
+[pubsub transport](/docs/server/pubsub/), which survives a consumer outage.
+
+## The `ping` event
+
+With `CALLBACKS.PING.ENABLED: true` the server sends a signed `ping` with empty `data` when it
+starts and then every `PING.INTERVAL`. Any 2xx within `PING.TIMEOUT` is a pass.
+
+It is posted to a **different path**: `BASE_URL` with `PING.PATH` appended as plain text. The defaults
+give:
+
+```text
+BASE_URL        http://backend:9000/pipewave/callback
+PING.PATH       /pipewave/ping
+ping goes to    http://backend:9000/pipewave/callback/pipewave/ping
+```
+
+A failed ping at startup stops the server, so your backend must be running first. What happens on
+later failures is described in
+[Deployment](/docs/server/deployment/#react-to-an-unhealthy-backend).
+
+## JWT mode
+
+With `AUTH.MODE: jwt` the server verifies tokens itself and never sends `inspect_token`. That saves a
+round trip per connection and per long-polling request.
+
+```yaml
+SERVER:
+  AUTH:
+    MODE: "jwt"
+    JWT:
+      JWKS_URL: "https://auth.example.com/.well-known/jwks.json"
+      USER_ID_CLAIM: "sub"
+      METADATA_CLAIMS: ["email", "role"]
+  CALLBACKS:
+    BASE_URL: "http://backend:9000/pipewave/callback" # still required
+```
+
+- Accepted algorithms are RS256, RS384, RS512, ES256, ES384, ES512 and EdDSA. HMAC (`HS256`) is
+  not accepted.
+- `exp` is required. `iss` and `aud` are **not** checked, so use a key that signs tokens for this
+  application only.
+- The user id claim must be a non-empty string. Metadata claims that are not strings are skipped.
+- Every session belongs to a user. There are no anonymous sessions in this mode.
+- If the JWKS URL cannot be reached at startup, the server still starts, but every login fails until
+  it has fetched the key set. Check the log for `Failed to refresh HTTP JWK Set`.
+- The verification error, for example an expired token, is returned to the client in the 401 body.
+
+The other callbacks work as described above. For the client side of login and token refresh, see
+[Authentication](/docs/guides/authentication/).
+
+## Related
+
+- [Configuration](/docs/server/configuration/) for every `CALLBACKS` key
+- [Pubsub transport](/docs/server/pubsub/) for durable asynchronous events
+- [REST admin API](/docs/server/rest-admin-api/) for calls in the other direction
+- [Hooks example, server mode](/docs/examples/hooks-server/)

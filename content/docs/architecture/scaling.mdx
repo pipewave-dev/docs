@@ -1,61 +1,93 @@
 ---
 title: Scaling Pipewave horizontally
-description: Pipewave scales across multiple containers by persisting session ownership and routing messages to whichever instance currently holds a session, without requiring sticky load-balancer sessions.
+description: Run several Pipewave containers behind one load balancer. What they share, what must match in the configuration, when you need sticky routing, and what to watch.
 ---
 
-Because session state — which instance holds a connection, and whether it is
-authenticated, temporarily disconnected, or transferring — is persisted rather than
-kept only in process memory, Pipewave can route a message to the correct instance even
-when your load balancer has no session affinity configured.
+Add containers behind your load balancer and point them at the same PostgreSQL and Valkey.
+WebSocket clients can connect and reconnect to any container, with no sticky sessions.
+Long-polling clients need [sticky routing](/docs/guides/sticky-sessions/), because a polling
+session lives in one container's memory.
 
-This page explains the multi-instance routing model and what you need to configure to
-run more than one Pipewave instance behind a shared load balancer.
+## Topology
 
-Reconnect buffering, targeted routing, cross-container ACK resolution, and graceful session transfer all work together to make this model safe under scale-out and rolling deploys.
+<Mermaid chart={`
+flowchart TB
+    C1["WebSocket clients"] --> LB
+    C2["Long-polling clients"] --> LB
+    LB["Load balancer<br/>any container for WebSocket,<br/>hash of X-Pipewave-ID for long polling"]
+    LB --> A["Container A"]
+    LB --> B["Container B"]
+    LB --> D["Container C"]
+    A & B & D <--> V[("Valkey")]
+    A & B & D <--> P[("PostgreSQL")]
+`} />
 
-## Multi-Instance Architecture
+| | Sticky routing |
+|---|---|
+| `GET /gw` (WebSocket) | Not needed. The connection token is stored in Valkey, so the container that upgrades may differ from the one that issued it |
+| `POST /issue-tmp-token` | Not needed |
+| `POST /lp` and `POST /lp-send` | **Required** with more than one container |
+| `/api/v1/*` (admin API, devices) | Not needed |
 
-```
-                    ┌──────────────┐
-                    │ Load Balancer│
-                    │ (sticky opt.)│
-                    └──────┬───────┘
-                           │
-              ┌────────────┼────────────┐
-              │            │            │
-        ┌─────┴─────┐ ┌───┴──────┐ ┌──┴───────┐
-        │Instance 1 │ │Instance 2│ │Instance 3│
-        │  Pipewave │ │ Pipewave │ │ Pipewave │
-        └─────┬─────┘ └────┬─────┘ └────┬─────┘
-              │            │            │
-              └────────────┼────────────┘
-                           │
-                    ┌──────┴───────┐
-                    │   PubSub     │
-                    │(Valkey/Redis)│
-                    └──────────────┘
-                           │
-                    ┌──────┴───────┐
-                    │ Connection   │
-                    │ Store        │
-                    │(PG / Dynamo) │
-                    └──────────────┘
-```
+If every client can use WebSocket, set
+[`enableLongPollingFallback: false`](/docs/sdk/core/) in the SDK and skip sticky routing.
 
-## Key Points
+## What containers share
 
-- **No sticky sessions required** — any healthy instance can accept a reconnect
-- **Targeted delivery first** — Pipewave prefers holder-aware routing instead of broadcasting every send to every instance
-- **Buffered reconnect window** — authenticated sessions can briefly enter `temp_disconnected`, with pending messages stored for later drain
-- **Graceful shutdown transfer** — `pw.Shutdown()` moves authenticated sessions to `transferring` and clears ownership so reconnects can land elsewhere
-- **Stateless containers, stateful session metadata** — PostgreSQL/DynamoDB track `instance_id`, `holder_id`, `connection_type`, `status`, and reconnect metadata
-- **Cross-container ACK support** — `SendToSessionWithAck` and `SendToUserWithAck` can resolve through the owning container
-- **Health checks** — Pipewave provides an `IsHealthy() bool` method for liveness/readiness probes
+| Setting | Rule |
+|---|---|
+| `POSTGRES.*`, `VALKEY.*` | The same database and Valkey for every container |
+| `INFO.ENV` | The same. It is part of the Valkey channel names, so containers with different values cannot reach each other |
+| `INFO.CONTAINER_ID` | Different. Leave it empty to have one generated |
+| `ANONYMOUS_INSTANCE.SECRET` | The same. Otherwise an anonymous client gets a new identity when it reaches another container |
+| `ACTIVE_CONNECTION.*` | The same, because each container applies its own cutoff to shared rows |
+| Webhook signing key (server mode) | The same key file. A missing file is created, so containers with separate disks end up with different keys |
+| Pipewave version | The same. See [Compatibility](/docs/reference/compatibility/#upgrading) |
 
-## Operational Guidance
+## What stays per container
 
-- give every instance a unique `INFO.CONTAINER_ID` — optional, since one is auto-generated when omitted; set it explicitly only when you want a stable, recognisable identity in logs and routing
-- configure `AUTO_MIGRATION` deliberately for your environment
-- size `ACTIVE_CONNECTION.PENDING_MSG_TTL` to cover short network drops and rolling deploy reconnects, not offline delivery
-- tune `PING_CHECKER` to match your proxy and idle-timeout environment
-- treat sticky sessions as an optimization, not a correctness requirement
+- **Rate limits.** A user connected to three containers can send three times `USER_RATE`.
+- **Duplicate detection.** A message ID that was seen on one container is new to another.
+- **`MAX_CONNECTIONS`.** It limits WebSocket connections on one container.
+- **`InsideActiveConnection`.** It counts local connections. `TotalActiveConnection` counts
+  all containers.
+
+## How sends scale
+
+- `SendToUser`, `SendToUsers` and `SendToSession` read the database once per call and publish
+  only to the containers that hold a session.
+- `SendToAll`, `SendToAuthenticated` and `SendToAnonymous` publish one message that every
+  container receives. `SendToAnonymous` does so even for a single instance ID.
+- Containers exchange messages through Valkey pub/sub, which does not store them. If a
+  container loses its subscription, it subscribes again. The third loss or failed attempt since
+  the process started, however far apart they are, makes Pipewave send `SIGTERM` to its own
+  process, so that your supervisor restarts it. In embedded mode that process is your
+  application.
+
+## Health, readiness and scaling signals
+
+Use `IsHealthy()`, or `GET /healthz` in server mode, as the **readiness** probe. It turns
+false during shutdown and while the worker queue is longer than
+`WORKER_POOL.UPPER_THRESHOLD`. Do not use it as a liveness probe: restarting an overloaded
+container disconnects all its clients and makes the load on the others worse.
+
+Good signals for adding containers are open connections and worker queue length, not CPU
+alone. Set `ACTIVE_CONNECTION.MAX_CONNECTIONS` below the process's file descriptor limit,
+since each WebSocket uses one. [Observability](/docs/guides/observability/) lists the
+metrics.
+
+## Checklist
+
+- End TLS at the load balancer. Pipewave needs the raw TCP connection for WebSocket.
+- Set the proxy's idle timeout above 60 seconds, and allow WebSocket upgrades.
+- Have the proxy set the client IP header named in `EXTRACT_HEADER.IP_HEADER`. Without it,
+  all clients share the proxy's address in the per-IP limits.
+- Send `SIGTERM` and allow enough time for shutdown, 60 seconds in server mode, so that
+  sessions are [handed over](/docs/architecture/reconnect-replay/#deploys-and-clean-shutdowns).
+- Schedule [`CleanUp`](/docs/embedded/module-api/clean-up/) on one container or in a job.
+
+## Related
+
+- [Deployment](/docs/server/deployment/) for server mode
+- [Delivery guarantees](/docs/architecture/delivery-guarantees/)
+- [Adapters](/docs/architecture/adapters/)

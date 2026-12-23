@@ -1,57 +1,103 @@
 ---
 title: "Monitoring"
-description: The Monitoring interface exposes both instance-local session stats and deployment-wide totals, plus internal worker pool state, through separate methods with different scopes.
+description: The Monitoring interface returns connection counts for this instance and for the whole deployment, and the state of the worker pool, for admin pages and custom health checks.
 ---
 
-`pw.Monitoring()` returns an interface for observing session and system state.
-Scope varies by method: `InsideActiveConnection` reports counts for the current
-instance only, `TotalActiveConnection` aggregates authenticated sessions across
-every instance, and `WorkerPoolStats` reports the local worker pool's queue length,
-capacity, and cumulative dropped jobs.
+`pw.Monitoring()` gives you three readings in code: connections on this instance, connections in the
+whole deployment, and the state of the worker pool. Use it for admin pages or your own metrics. If you
+run Prometheus, the [built-in metrics](/docs/guides/observability/) already include connection counts.
+
+## Signature
+
+```go title="Signature: pw.Monitoring()"
+InsideActiveConnection(ctx context.Context) (*business.SumaryActiveConnection, aerror.AError)
+TotalActiveConnection(ctx context.Context) (int, aerror.AError)
+WorkerPoolStats(ctx context.Context) (business.WorkerPoolSummary, aerror.AError)
+```
+
+`business` is `github.com/pipewave-dev/go-pkg/core/service/business`. The spelling of the type and
+field names below is the one used in the package.
 
 ## InsideActiveConnection
 
-Get session stats for **the current instance only** (not other instances behind the load balancer):
+Counts the connections held by **this instance**, from memory. It never returns an error.
 
-```go
-summary, aErr := h.i.Monitoring().InsideActiveConnection(ctx)
-// summary.AnonymosConnection — number of unauthenticated sessions
-// summary.UserConnection     — number of authenticated sessions
-// summary.TotalUser          — number of distinct authenticated users
-```
+| Field of `SumaryActiveConnection` | Type | Meaning |
+|---|---|---|
+| `AnonymosConnection` | `int` | Connections of anonymous clients |
+| `UserConnection` | `int` | Connections of signed-in users |
+| `TotalUser` | `int` | Different users. All anonymous clients together add one |
 
 ## TotalActiveConnection
 
-Get the **total number of authenticated sessions** across **all instances**:
+Counts the sessions of **all instances**, signed in and anonymous, with a database query. Sessions that
+are reconnecting are included, because every session with a heartbeat inside `HEARTBEAT_CUTOFF`
+counts.
 
-```go
-total, aErr := h.i.Monitoring().TotalActiveConnection(ctx)
-```
+Returns `ErrUnexpectedDatabase` when the query fails. With the DynamoDB repository the result is always
+0, see [known limits](/docs/embedded/configuration/#dynamodb).
 
 ## WorkerPoolStats
 
-Get the current state of the internal worker pool:
+Reads the queue in front of the workers of **this instance**. It never returns an error.
 
-```go
-stats, aErr := h.i.Monitoring().WorkerPoolStats(ctx)
-// stats.Length   int   — current number of jobs queued in the pool
-// stats.Capacity int   — maximum capacity of the pool
-// stats.Dropped  int64 — cumulative jobs discarded because the pool was full
+| Field of `WorkerPoolSummary` | Type | Meaning |
+|---|---|---|
+| `Length` | `int` | Jobs waiting for a worker |
+| `Capacity` | `int` | Size of the queue, [`WORKER_POOL.BUFFER`](/docs/embedded/configuration/#worker_pool) |
+| `Dropped` | `int64` | Jobs refused since the start because the queue was full |
+
+`Length` close to 0 is normal. If it keeps growing, handlers are slower than the traffic: raise
+`WORKERS` or move slow work out of `HandleMessage`. `Dropped` only ever rises, so alert when it
+increases. A refused read is tried again, so client messages are delayed rather than lost.
+
+## Example
+
+```go title="stats.go"
+package app
+
+import (
+    "encoding/json"
+    "net/http"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// StatsHandler is meant for an internal port.
+func StatsHandler(pw pipewave.ModuleDelivery) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        mon := pw.Monitoring()
+
+        local, aErr := mon.InsideActiveConnection(r.Context())
+        if aErr != nil {
+            http.Error(w, aErr.Error(), aErr.ErrorCode().HttpCode())
+            return
+        }
+        total, aErr := mon.TotalActiveConnection(r.Context())
+        if aErr != nil {
+            http.Error(w, aErr.Error(), aErr.ErrorCode().HttpCode())
+            return
+        }
+        pool, aErr := mon.WorkerPoolStats(r.Context())
+        if aErr != nil {
+            http.Error(w, aErr.Error(), aErr.ErrorCode().HttpCode())
+            return
+        }
+
+        w.Header().Set("Content-Type", "application/json")
+        _ = json.NewEncoder(w).Encode(map[string]any{
+            "instance_user_connections":      local.UserConnection,
+            "instance_anonymous_connections": local.AnonymosConnection,
+            "total_connections":              total,
+            "queue_length":                   pool.Length,
+            "queue_dropped":                  pool.Dropped,
+        })
+    }
+}
 ```
 
-> **`Dropped` is the signal to watch.** `Length` near `Capacity` only tells you the pool is busy; a rising `Dropped` count means work is actively being thrown away. Alert on its rate of change, not its absolute value — it is a cumulative counter.
+## Related
 
-**Example — exposing metrics via an HTTP endpoint:**
-
-```go
-http.HandleFunc("/internal/stats", func(w http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
-
-    inside, _ := pw.Monitoring().InsideActiveConnection(ctx)
-    total, _  := pw.Monitoring().TotalActiveConnection(ctx)
-    pool, _   := pw.Monitoring().WorkerPoolStats(ctx)
-
-    fmt.Fprintf(w, "inside: %s\ntotal: %d\npool: %s\n",
-        inside.String(), total, pool.String())
-})
-```
+- [Observability](/docs/guides/observability/): Prometheus metrics and traces
+- [IsHealthy](/docs/embedded/module-api/is-healthy/)
+- [Admin REST API](/docs/embedded/setup/#add-the-admin-rest-api): the same numbers over HTTP

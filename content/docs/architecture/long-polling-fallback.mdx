@@ -1,88 +1,121 @@
 ---
 title: Long-polling fallback
-description: When a WebSocket connection cannot be established, Pipewave automatically falls back to long-polling with request batching, without requiring any change to application message handlers.
+description: When the SDK switches from WebSocket to long polling, how polling works on the server, why it needs sticky routing with several containers, and where it behaves differently.
 ---
 
-Some networks and proxies block or interfere with WebSocket upgrades. When the client
-SDK exhausts its WebSocket retry budget, it transparently switches to long-polling,
-and your `HandleMessage` and message-handler code on both ends continues to work
-unchanged.
+Some networks block WebSocket. When the SDK cannot open one, it switches to long polling:
+the client keeps one HTTP request waiting, and the server answers it as soon as there is a
+message. Your message handlers do not change on either side. With more than one container,
+long polling needs [sticky routing](#sticky-routing), which WebSocket does not.
 
-This page covers how the fallback is triggered, how pending messages are batched per
-request, and how to inspect which transport a session is currently using.
+## When the SDK switches
 
-> npm: [@pipewave/react](https://www.npmjs.com/package/@pipewave/react) · Source: [github.com/pipewave-dev/node-client](https://github.com/pipewave-dev/node-client)
+<Mermaid chart={`
+flowchart TD
+    S["connect()"] --> P{"Did this tab<br/>use long polling before?"}
+    P -->|yes| LP["Long polling"]
+    P -->|no| W["Try WebSocket"]
+    W -->|opens| OK["Connected on WebSocket"]
+    W -->|"retries used up,<br/>or token request fails"| L{"Has a WebSocket opened<br/>since the page loaded?"}
+    OK -->|"drops and<br/>cannot reconnect"| L
+    L -->|no| LP
+    L -->|yes| SUS["SUSPEND<br/>wait for resetRetryCount()"]
+    LP -->|"any failed poll"| SUS
+`} />
 
-## How It Works
+- **A WebSocket that worked once is not given up.** After one has opened, a later failure is
+  treated as an outage. The client suspends instead of switching.
+- **The choice lasts for the tab.** Once long polling has worked, the SDK stores
+  `PIPEWAVE_TRANSPORT = lp` in `sessionStorage`, and reloads and `reconnect()` stay on it.
+- **You can turn it off** with
+  [`enableLongPollingFallback: false`](/docs/sdk/core/).
 
-1. The frontend attempts a WebSocket connection.
-2. If the connection fails, it retries with exponential backoff.
-3. When the retry budget is exhausted, what happens next depends on whether the transport is **locked** — see below.
-4. Your `usePipewaveMessage`, `usePipewaveSend`, and other handlers continue to work.
-5. Use `usePipewaveConnectionInfo()` to inspect the active `transport`.
+How to show this to users, recover from `SUSPEND`, go back to WebSocket and force long
+polling in tests is described in
+[Errors and reconnection](/docs/sdk/errors-and-reconnection/#long-polling).
 
-### Transport locking
+## How polling works
 
-The first time a transport connects successfully, Pipewave records it in `sessionStorage['PIPEWAVE_TRANSPORT']` and **locks** it. This changes the exhaustion behaviour:
+<Mermaid chart={`
+sequenceDiagram
+    participant C as Client
+    participant P as Pipewave container
+    participant Q as Valkey list
+    C->>P: POST /issue-tmp-token
+    P-->>C: connToken, instanceId if anonymous
+    C->>P: POST /lp
+    P->>Q: take up to 64 messages, or wait
+    Note over P,Q: up to 30 s
+    Q-->>P: messages
+    P-->>C: 200, array of frames
+    C->>P: POST /lp again, within 5 s
+    C->>P: POST /lp-send with one frame
+    P-->>C: 202 Accepted
+    P->>Q: reply from HandleMessage
+    Q-->>P: next message
+    P-->>C: 200, array of frames
+`} />
 
-| Transport state | Retry budget exhausted → |
+| Limit | Value |
 |---|---|
-| Not locked (WebSocket never succeeded in this tab) | falls back to long polling |
-| Locked (WebSocket previously connected) | **suspends** — `onMaxRetry` fires and `isSuspended` becomes `true` |
+| Longest wait for one poll | 30 seconds, then `204` |
+| Messages in one response | 64 |
+| Time between two polls before the session closes | 5 seconds |
+| Body of one `/lp-send` | 1 MiB. Longer bodies are cut off, not rejected |
 
-The reasoning: if WebSocket has already worked in this session, a later failure is more likely a transient network problem than a blocked transport, so downgrading permanently would be wrong. Call `resetRetryCount()` to try again.
+These values are fixed. Proxies in front of Pipewave must allow requests that stay quiet for
+more than 30 seconds. [Wire protocol](/docs/reference/wire-protocol/#long-polling) lists
+every status code.
 
-A locked `lp` transport is also restored on the next page load in the same tab, so a client that fell back stays on long polling instead of re-probing WebSocket every reload.
+`InspectToken` runs on every `/lp` and every `/lp-send`, so at least twice per round trip.
+Cache its result if it calls another service.
 
-### Forcing Long Polling for testing
+## Sticky routing
 
-```js
-localStorage.setItem('FORCE_LONG_POLLING', 'true')
-```
+A long-polling session lives in the memory of the container that received the first poll.
+Without sticky routing:
 
-With this set, Pipewave skips WebSocket entirely and starts on long polling. Useful for exercising the fallback path locally.
+- `POST /lp-send` returns `404` when it reaches another container, and the message is lost.
+- `POST /lp` on another container starts a new connection for the same session and closes the
+  old one. `InspectToken` and `OnNewConnection` run again each time, and the closed
+  connection leaves a timer behind that later
+  [removes the session's record](/docs/architecture/delivery-guarantees/#known-gaps).
 
-## Automatic Batching
+Route by a hash of the `X-Pipewave-ID` header, which the client sends on
+`/issue-tmp-token`, `/lp` and `/lp-send`. Do not use the `__pw_uid` cookie for this. It
+expires after 5 minutes, is empty for anonymous clients, and is not sent by the SDK when the
+API is on another origin. [Sticky sessions](/docs/guides/sticky-sessions/) has proxy
+configurations.
 
-To prevent "one HTTP request per message" overhead, the backend batches pending messages:
+If you cannot route this way, set `enableLongPollingFallback: false` in the SDK.
 
-- if a user has multiple pending messages when the long-poll request arrives, they are batched into a single response
-- the response is a binary frame container: `[<msg1>, <msg2>, <msg3>]`
-- the frontend unpacks the array and dispatches events sequentially
+## Limits of long polling
 
-## Status and Transport UI
+| | WebSocket | Long polling |
+|---|---|---|
+| Message reaches the transport when | It is written to the socket | It is added to a Valkey list |
+| Lost if the connection fails at that moment | Bytes in flight | The whole response, up to 64 messages |
+| Order of messages from the client | Kept | Not guaranteed if `/lp-send` requests overlap |
+| Refreshes the session's heartbeat | Yes | No, unless the client sends heartbeat frames |
+| Counted by `MAX_CONNECTIONS` | Yes | No |
+| Triggers `OnCloseConnection` | Yes | No. `OnCloseRegister` works for both |
 
-Use `transport` to show when long polling is active, and `isSuspended` when all retry attempts are exhausted and no active transport is available:
+The heartbeat row matters most. The SDK does not send heartbeats on long polling, and polls
+do not count as one. One `HEARTBEAT_CUTOFF` (60 seconds by default) after the session
+started:
 
-```tsx
-function ConnectionBanner() {
-    const { transport, isSuspended, resetRetryCount } = usePipewaveConnectionInfo()
+- `CheckOnline` returns `false` and `GetUserSessions` omits the session.
+- `SendToUser`, `SendToUsers`, `SendToSession` and the `WithAck` calls no longer find the
+  session from **another** container. On the container that holds the session they keep
+  working, and so do broadcasts.
+- `SendToUser` with a push option sends a push although the user is connected.
+- Messages sent after a drop are no longer buffered.
 
-    if (isSuspended) {
-        return <button onClick={resetRetryCount}>Retry connection</button>
-    }
+A [custom client](/docs/guides/custom-client/) avoids this by sending the
+[heartbeat frame](/docs/reference/wire-protocol/#heartbeat) to `/lp-send` every 30 seconds.
 
-    if (transport === 'lp') {
-        return <div>WebSocket unavailable. Running on long polling.</div>
-    }
+## Related
 
-    return null
-}
-```
-
-## Session Model
-
-Long polling participates in the same session model as WebSocket:
-
-- reconnect recovery is aligned across transports
-- buffered messages can still be drained in reconnect-oriented flows
-- the transport a session is using is visible from the backend via [GetUserSessions](/docs/embedded/module-api/get-user-sessions/) — there is no frontend API for inspecting other sessions
-
-## When Does Fallback Happen?
-
-Common scenarios where WebSocket connections may be blocked:
-
-- corporate firewalls or VPNs that block the `Upgrade` header
-- proxy servers that do not support WebSocket passthrough
-- older network infrastructure
-- restrictive Content Security Policies
+- [Delivery guarantees](/docs/architecture/delivery-guarantees/)
+- [Connection lifecycle](/docs/architecture/connection-lifecycle/)
+- [Scaling](/docs/architecture/scaling/)

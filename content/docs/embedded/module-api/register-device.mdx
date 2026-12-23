@@ -1,0 +1,101 @@
+---
+title: "RegisterDevice"
+description: RegisterDevice stores a Firebase Cloud Messaging token for a user so that SendToUser with WithPush can notify the device when the user has no session.
+---
+
+`RegisterDevice` links a Firebase Cloud Messaging (FCM) token to a user. Once a device is registered,
+[SendToUser with `WithPush`](/docs/embedded/module-api/send-to-user/#push-notifications) can show a
+notification on it while the user has no open session.
+
+Call it from your own endpoint, or [mount the ready-made one](/docs/embedded/setup/#add-the-device-endpoints)
+and let the client register itself.
+
+## Signature
+
+```go title="Signature"
+RegisterDevice(ctx context.Context, userID string, token string, platform string) aerror.AError
+```
+
+## Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database query |
+| `userID` | `string` | Owner of the device. Take it from the authenticated request, never from the request body |
+| `token` | `string` | The FCM registration token from the device |
+| `platform` | `string` | `"web"`, `"ios"` or `"android"` |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | The device is registered |
+| `ErrValidateRequired` | `userID` or `token` is empty |
+| `ErrValidateOneOf` | `platform` is not one of the three values |
+| `ErrUnexpectedDatabase` | The device could not be saved |
+
+The token is not checked with Firebase. A token that turns out to be unregistered is removed when a
+push to it fails.
+
+## Behaviour
+
+- A token belongs to one user. Registering it again for someone else moves it, which is what you want
+  when two people share a browser.
+- Registering the same token again refreshes its "last seen" time. Do this **on every app start**:
+  [CleanUp](/docs/embedded/module-api/clean-up/) removes devices that were not seen for
+  `PUSH.STALE_AFTER` (30 days by default).
+- A user can have any number of devices. Each push goes to all of them.
+- Devices are stored even while `PUSH.ENABLED` is false.
+- All instances share the devices through the database.
+
+## Example
+
+```go title="register_device.go"
+package app
+
+import (
+    "encoding/json"
+    "net/http"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// RegisterDeviceHandler stores the caller's device. currentUser is your own
+// session check and returns an empty string for signed-out visitors.
+func RegisterDeviceHandler(pw pipewave.ModuleDelivery, currentUser func(*http.Request) string) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        userID := currentUser(r)
+        if userID == "" {
+            http.Error(w, "unauthorized", http.StatusUnauthorized)
+            return
+        }
+
+        var body struct {
+            Token    string `json:"token"`
+            Platform string `json:"platform"`
+        }
+        if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
+            http.Error(w, "invalid body", http.StatusBadRequest)
+            return
+        }
+
+        if aErr := pw.Services().RegisterDevice(r.Context(), userID, body.Token, body.Platform); aErr != nil {
+            // 400 for invalid values, 500 when the database failed.
+            http.Error(w, aErr.Error(), aErr.ErrorCode().HttpCode())
+            return
+        }
+        w.WriteHeader(http.StatusNoContent)
+    }
+}
+```
+
+## Notes
+
+The device table arrived with schema version 2. When you upgrade an existing database, read
+[Schema migrations](/docs/embedded/configuration/#schema-migrations) first.
+
+## Related
+
+- [UnregisterDevice](/docs/embedded/module-api/unregister-device/): call it on sign-out
+- [Push notifications](/docs/guides/push-notifications/): Firebase setup and the browser side
+- [`PUSH` configuration](/docs/embedded/configuration/#push)

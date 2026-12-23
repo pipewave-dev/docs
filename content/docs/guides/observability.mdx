@@ -1,0 +1,276 @@
+---
+title: Observability
+description: Turn on Prometheus metrics, health checks, logs and traces for Pipewave, with the full metric list and alert rules you can copy.
+---
+
+Pipewave exposes Prometheus metrics on its own port, a health check for your load balancer,
+structured logs, and OpenTelemetry traces. Metrics and traces are off by default. This guide
+turns them on and gives you a starting set of alerts.
+
+## Turn on metrics
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+Enable metrics in the configuration:
+
+```go
+Metrics: &types.MetricsT{
+	Enabled:          true,
+	Port:             9090,
+	Path:             "/metrics",
+	MsgTypeAllowlist: []string{"CHAT_SEND", "SAVE_NOTE"},
+},
+```
+
+Then start the metrics listener next to your HTTP server. `ServeMetrics` blocks until it is
+shut down:
+
+```go
+go func() {
+	if err := pw.ServeMetrics(); err != nil {
+		slog.Error("metrics listener stopped", "error", err)
+	}
+}()
+```
+
+On shutdown, call `pw.ShutdownMetrics(ctx)`.
+
+<Callout type="warn" title="If your app already uses OpenTelemetry metrics">
+Enabling Pipewave's metrics replaces the global OpenTelemetry meter provider of the whole
+process. If your app sets its own, set it after `pipewave.New` and check that both sets of
+metrics still arrive.
+</Callout>
+
+</Tab>
+<Tab value="Server">
+
+```yaml title="config.yaml"
+METRICS:
+  ENABLED: true
+  PORT: 9090
+  PATH: "/metrics"
+  MSG_TYPE_ALLOWLIST: ["CHAT_SEND", "SAVE_NOTE"]
+```
+
+The server starts and stops the listener for you.
+
+</Tab>
+</Tabs>
+
+Check that it works:
+
+```bash
+curl -s http://localhost:9090/metrics | grep '^pipewave_'
+```
+
+- **Keep the port private.** It has no login and listens on all network interfaces.
+- **List the message types you want to see separately.** Clients choose the message type, so
+  Pipewave counts every type that is not in the list as `other`. This keeps the number of
+  time series small.
+
+Point Prometheus at every instance, not at the load balancer:
+
+```yaml title="prometheus.yml"
+scrape_configs:
+  - job_name: pipewave
+    static_configs:
+      - targets: ["pipewave-1:9090", "pipewave-2:9090"]
+```
+
+## Metrics
+
+Each instance reports its own numbers. Use `sum()` for the total.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `pipewave_connections_active` | Gauge | `auth`: `user`, `anon` |
+| `pipewave_users_active` | Gauge | |
+| `pipewave_connections_accepted_total` | Counter | `transport`: `ws`, `longpoll`; `auth` |
+| `pipewave_connections_rejected_total` | Counter | `transport`; `reason`: `missing_token`, `invalid_token`, `upgrade_failed`, `register_failed` |
+| `pipewave_connection_duration_seconds` | Histogram | `auth` |
+| `pipewave_client_messages_total` | Counter | `msg_type`; `outcome`: `ok`, `error`, `invalid_schema`, `dedup`, `rate_limited` |
+| `pipewave_client_message_duration_seconds` | Histogram | `msg_type` |
+| `pipewave_build_info` | Gauge, always 1 | `version`, `container_id` |
+
+Server mode adds metrics for the calls to your backend:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `pipewave_callback_duration_seconds` | Histogram | `event_type`; `mode`: `sync`, `async`, `pubsub` |
+| `pipewave_callback_errors_total` | Counter | `event_type`; `mode`; `reason`: `timeout`, `conn_refused`, `dns`, `status_4xx`, `status_5xx`, `other` |
+| `pipewave_callback_retries_total` | Counter | `event_type`; `mode` |
+| `pipewave_callback_dropped_total` | Counter | `event_type` |
+| `pipewave_callback_breaker_open` | Gauge, 0 or 1 | |
+
+The endpoint also returns the standard `go_*` and `process_*` metrics.
+
+### What to know when you read them
+
+- **Use averages for latency, not percentiles.** The histograms' smallest bucket is 5
+  seconds, so `histogram_quantile` gives meaningless values for normal requests. Divide the
+  sum by the count, as in the alerts below.
+- **Heartbeats and ACKs count as messages** with the type `other`.
+- **`pipewave_connections_rejected_total` covers WebSocket only.** Failed logins at
+  `/issue-tmp-token` are not counted there. In server webhook mode, look at
+  `pipewave_callback_errors_total` with `event_type="inspect_token"`.
+- **`register_failed`** means that `OnNewConnection` rejected the client, the instance is
+  full or unhealthy, or the database failed.
+- **All anonymous visitors on an instance count as one user** in `pipewave_users_active`.
+- **Sends are not counted.** There is no metric for messages from your backend, for push
+  notifications or for buffered messages.
+- **`pipewave_build_info` reports `v0.0.1`** in every release so far. Do not use it to check
+  which version is running.
+
+## Alerts
+
+Adjust the numbers to your traffic.
+
+```yaml title="pipewave-alerts.yml"
+groups:
+  - name: pipewave
+    rules:
+      - alert: PipewaveDown
+        expr: up{job="pipewave"} == 0
+        for: 2m
+
+      - alert: PipewaveConnectionsRejected
+        expr: sum by (reason) (rate(pipewave_connections_rejected_total[5m])) > 1
+        for: 5m
+
+      - alert: PipewaveMessageErrors
+        expr: |
+          sum(rate(pipewave_client_messages_total{outcome=~"error|invalid_schema"}[5m]))
+            / sum(rate(pipewave_client_messages_total[5m])) > 0.05
+        for: 10m
+
+      - alert: PipewaveSlowMessages
+        expr: |
+          sum(rate(pipewave_client_message_duration_seconds_sum[5m]))
+            / sum(rate(pipewave_client_message_duration_seconds_count[5m])) > 0.5
+        for: 10m
+
+      # Server mode only
+      - alert: PipewaveBackendUnreachable
+        expr: max(pipewave_callback_breaker_open) == 1
+        for: 1m
+
+      - alert: PipewaveEventsLost
+        expr: sum by (event_type) (increase(pipewave_callback_dropped_total[10m])) > 0
+```
+
+A sudden drop of `sum(pipewave_connections_active)` is also worth an alert, once you know
+your normal daily pattern.
+
+## Health check
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+```go
+mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	if !pw.IsHealthy() {
+		http.Error(w, "unhealthy", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+})
+```
+
+</Tab>
+<Tab value="Server">
+
+`GET /healthz` on the admin port, `8081` by default, needs no API key. It answers `200` with
+`{"healthy":true}`, or `503` with `{"healthy":false}`. It also reports the state of your
+backend when `CALLBACKS.PING` is on, and of NATS when you use it.
+
+</Tab>
+</Tabs>
+
+An instance is unhealthy while it starts, while it shuts down, and while its queue of
+incoming work is above `WORKER_POOL.UPPER_THRESHOLD`. An unhealthy instance does not
+serve new WebSocket connections, but keeps serving the open ones. A client that is sent there
+anyway gets no HTTP error: the upgrade succeeds and then nothing answers.
+
+Use the check for **readiness**, so that new clients go elsewhere. Do not use it for
+liveness: a restart would disconnect everyone on an instance that is only busy.
+
+It does not test the database or Valkey. Monitor those separately.
+
+## Live numbers
+
+For a dashboard or an admin page, ask Pipewave directly:
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+```go
+total, aErr := pw.Monitoring().TotalActiveConnection(ctx)   // all instances
+inside, aErr := pw.Monitoring().InsideActiveConnection(ctx) // this instance
+pool, aErr := pw.Monitoring().WorkerPoolStats(ctx)          // this instance
+```
+
+See [monitoring](/docs/embedded/module-api/monitoring/).
+
+</Tab>
+<Tab value="Server">
+
+```bash
+curl http://localhost:8081/api/v1/monitoring/connections \
+  -H "Authorization: Bearer $PIPEWAVE_API_KEY"
+curl http://localhost:8081/api/v1/monitoring/worker-pool \
+  -H "Authorization: Bearer $PIPEWAVE_API_KEY"
+```
+
+</Tab>
+</Tabs>
+
+If `dropped` in the worker pool numbers keeps rising, the instance is overloaded, or
+`HandleMessage` is too slow. No metric shows this value.
+
+## Logs
+
+Pipewave logs with Go's `log/slog`. In embedded mode it uses your logger:
+
+```go
+logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+slog.SetDefault(logger) // most messages use the default logger
+pw := pipewave.New(pipewave.PipewaveConfig{
+	SlogIns: logger, // operation logs use this one
+	// ...
+})
+```
+
+The server writes plain text to standard error.
+
+By default, every database operation writes two lines, `Started` and `Succeeded`. In a busy
+system that is most of the output. To hide them, log them at debug level:
+
+```yaml
+OTEL:
+  LOG_LEVEL: -4
+```
+
+This works even with `OTEL.ENABLED: false`. Log lines contain user IDs and instance IDs, so
+treat the logs as personal data.
+
+## Traces
+
+Send traces to an OpenTelemetry collector:
+
+```yaml
+OTEL:
+  ENABLED: true
+  EXPORTER_TYPE: "otlp-grpc" # or otlp-http
+  COLLECTOR_ENDPOINT: "otel-collector:4317"
+  COLLECTOR_INSECURE: true # no TLS to the collector
+```
+
+Do not use `EXPORTER_TYPE: file` in %GO_VERSION%, because it crashes at startup. `stdout` works for
+local tests. See [`OTEL`](/docs/embedded/configuration/#otel) for all options.
+
+## Related
+
+- [Deployment](/docs/server/deployment/) and [scaling](/docs/architecture/scaling/)
+- [Troubleshooting](/docs/troubleshooting/)
+- [Debug panel](/docs/guides/debug-panel/): the client's side of a connection

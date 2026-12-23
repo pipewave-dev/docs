@@ -1,4 +1,4 @@
 {
-  "title": "Server mode",
-  "pages": ["overview", "webhook", "pubsub", "rest-admin-api", "configuration", "deployment"]
+  "title": "Server Mode",
+  "pages": ["overview", "configuration", "webhook", "pubsub", "rest-admin-api", "api", "deployment"]
 }

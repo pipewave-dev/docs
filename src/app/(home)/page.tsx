@@ -5,7 +5,6 @@ import TouchPoints from '@/components/landing/touch-points';
 import Features from '@/components/landing/features';
 import Sdks from '@/components/landing/sdks';
 import Comparison from '@/components/landing/comparison';
-import TradeOffs from '@/components/landing/trade-offs';
 import Quickstart from '@/components/landing/quickstart';
 import { buildMetadata } from '@/lib/metadata';
 import { softwareApplicationLd } from '@/lib/structured-data';
@@ -38,12 +37,11 @@ export default function HomePage() {
         dangerouslySetInnerHTML={{ __html: serializeLd(softwareApplicationLd()) }}
       />
       <Hero />
+      <Features />
+      <Comparison />
       <Modes />
       <TouchPoints />
-      <Features />
       <Sdks />
-      <Comparison />
-      <TradeOffs />
       <Quickstart />
     </main>
   );

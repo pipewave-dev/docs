@@ -1,0 +1,204 @@
+---
+title: "Example: hooks demo"
+description: One card per Pipewave React hook, backed by several Go instances behind nginx. Shows server push, lifecycle hooks, replay after a reconnect and sticky routing.
+---
+
+This example shows each React hook in its own small file, and what the backend does to feed
+it. The backend runs as four instances, so you can also see that a message reaches a browser
+no matter which instance sends it.
+
+<Mermaid chart={`graph LR
+  B[Browser] --> N["nginx, port 8081"]
+  N --> P1[backend-1]
+  N --> P2[backend-2]
+  N --> P3[backend-3]
+  P1 & P2 & P3 --- S[(PostgreSQL and Valkey)]
+  A["actor, pushes the clock"] --- S`} />
+
+Source: [go-embedded-example/02-hooks-demo](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo)
+
+## Run it
+
+Port 8081 must be free. The backend runs in Docker, so you do not need Go. In the
+[example repository](/docs/examples/#get-the-code):
+
+```bash
+cd go-embedded-example/02-hooks-demo/backend
+docker compose up -d --build --wait
+```
+
+In a second terminal:
+
+```bash
+cd go-embedded-example/02-hooks-demo/frontend-react
+pnpm install
+pnpm dev
+```
+
+Open the printed URL and click **Mount** on a card to render it.
+
+<Callout type="warn" title="Not authentication">
+The examples take the access token as the user name, so anyone can be anyone. Replace that
+check before you use the code. See [Authentication](/docs/guides/authentication/).
+</Callout>
+
+## The cards
+
+Each card is one file in `frontend-react/src/pages`.
+
+| Card | Hook | Backend |
+|---|---|---|
+| 1. Connection status | `usePipewaveConnectionInfo` | |
+| 2. Send only | `usePipewaveSend` | logs the message, sends no reply |
+| 3. Subscribe to a message type | `usePipewaveMessage` | echoes the bytes |
+| 4. Subscribe to errors | `usePipewaveError` | returns an error |
+| 5. Latest message | `usePipewaveLatestMessage` | pushes your sessions when one opens or closes |
+| 6. Message history | `usePipewaveMessageHistory` | pushes a timestamp every 2 seconds |
+| 7. Request and reply | `usePipewaveSendWaitAck` | replies after one second per character |
+| 8. All in one | several | replies to a ping |
+
+The [React reference](/docs/sdk/react/) describes every hook.
+
+## Try this
+
+**Several instances.** Open a second tab and mount card 5 in both. The column *held by*
+shows the instance that holds each session. Card 6 works in both tabs, although the clock
+runs on the actor, which holds no session at all.
+
+**Replay.** Mount card 6 and open the panel with the **PW** button at the bottom left. Click
+**Disconnect**, wait a few seconds, then click **Connect**. The missed ticks arrive at once.
+See [Reconnect and replay](/docs/architecture/reconnect-replay/).
+
+**Request timeout.** In card 7, send `hi`, then `hello world`. The second one needs 6
+seconds, but the hook waits for 5.
+
+**Long polling.** Run `localStorage.FORCE_LONG_POLLING = "true"` in the browser console and
+reload. Card 1 now shows the transport `lp`. To go back, remove the key and open the page in
+a new tab, because a tab keeps the transport it has used.
+
+## How the backend works
+
+### Pushing without a request
+
+`SendToUser` sends to every session of a user. The caller does not need to know which
+instance holds them:
+
+```go title="backend/handler.go"
+// runClock pushes a timestamp every 2 seconds. It never asks which instance holds the
+// connection: SendToUser finds it.
+func (h *handler) runClock(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			payload := fmt.Sprintf("unix-ts: %d", time.Now().Unix())
+			if err := h.pw.Services().SendToUser(ctx, demoUserID, MsgTypeNeverStopClock, []byte(payload)); err != nil {
+				slog.Error("send clock", "error", err)
+			}
+		}
+	}
+}
+```
+
+Only the actor runs this loop. If every instance did, each tick would be sent four times.
+
+### Lifecycle hooks
+
+`OnNewConnection` runs before a connection is admitted, and `OnCloseRegister` after one is
+closed. Both call the same function, which waits a moment before it reads the list, because
+the session is still being added or removed when the hooks run. Do not rely on an error from
+`OnNewConnection` to keep a user out: a
+[long-polling client can get in on its next poll](/docs/embedded/lifecycle-hooks/#onnewconnection).
+
+```go title="backend/handler.go"
+// OnNewConnection runs before a connection is admitted. Returning an error rejects it.
+func (h *handler) OnNewConnection(ctx context.Context, auth pwTypes.WebsocketAuth) error {
+	h.sessionsChanged(auth)
+	return nil
+}
+```
+
+```go title="backend/handler.go"
+// sessionsChanged pushes the list of sessions to all sessions of the user.
+func (h *handler) sessionsChanged(auth pwTypes.WebsocketAuth) {
+	if auth.IsAnonymous() {
+		return
+	}
+	// The hooks run while the session is still being added or removed. Wait until
+	// that is done before reading the list.
+	time.AfterFunc(500*time.Millisecond, func() {
+		ctx := context.Background()
+		sessions, err := h.pw.Services().GetUserSessions(ctx, auth.UserID)
+		if err != nil {
+			slog.Error("get sessions", "user", auth.UserID, "error", err)
+			return
+		}
+		var list strings.Builder
+		for _, s := range sessions {
+			fmt.Fprintf(&list, "%s | %s | %s | %s | %s | %s\n",
+				s.UserID, s.InstanceID, s.HolderID, s.ConnectionType, s.Status, s.ConnectedAt.Format(time.RFC3339))
+		}
+		if err := h.pw.Services().SendToUser(ctx, auth.UserID, MsgTypeSessionInfoUpdate, []byte(list.String())); err != nil {
+			slog.Error("send session info", "user", auth.UserID, "error", err)
+		}
+	})
+}
+```
+
+```go title="backend/main.go"
+h := &handler{pw: pw}
+pw.SetFns(&pwTypes.Fns{
+	InspectToken:    inspectToken,
+	HandleMessage:   h,
+	OnNewConnection: h,
+})
+// Fns.OnCloseConnection covers WebSocket sessions only. OnCloseRegister also
+// covers long polling.
+pw.Services().OnCloseRegister().RegisterAll(h.sessionsChanged)
+```
+
+### Start order
+
+With `AutoMigration` off, `pipewave.New` panics when the tables are missing. So one instance
+creates them, and the others wait until it is healthy:
+
+```yaml title="backend/docker-compose.yml"
+# The API instances wait for the actor, because the actor creates the tables.
+x-api: &api
+  <<: *app
+  depends_on:
+    actor:
+      condition: service_healthy
+```
+
+The health check calls an endpoint that returns `pw.IsHealthy()`.
+
+### Sticky routing
+
+A WebSocket may connect to any instance. Long polling may not, because its session lives in
+the memory of one instance. nginx therefore routes by the session id that the SDK sends:
+
+```nginx title="backend/nginx.conf"
+map $http_x_pipewave_id $backend_key {
+    ""      $request_id;
+    default $http_x_pipewave_id;
+}
+
+upstream backend {
+    hash $backend_key consistent;
+    server backend-1:8080;
+    server backend-2:8080;
+    server backend-3:8080;
+}
+```
+
+See [Sticky sessions](/docs/guides/sticky-sessions/) for other proxies.
+
+## Next
+
+- [Hooks demo with pipewave-server](/docs/examples/hooks-server/): the same demo without Go
+- [Lifecycle hooks](/docs/embedded/lifecycle-hooks/)
+- [Scaling](/docs/architecture/scaling/)

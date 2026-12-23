@@ -1,8 +1,8 @@
 const ROWS = [
   ['Addressing', 'User-based', 'Connection-based', 'Channel-based', 'Channel-based'],
-  ['Backend', 'Go', 'Node.js', 'Go', 'Hosted service'],
-  ['Sticky sessions', 'Not required', 'Required without adapter', 'Not required', 'Not applicable'],
-  ['Client SDKs', 'Purpose-built per framework', 'Framework-agnostic', 'Framework-agnostic', 'Framework-agnostic'],
+  ['Deployment model', 'Go embedded or standalone server', 'Node.js server', 'Go server', 'Hosted service'],
+  ['Sticky sessions', 'Only for long polling', 'Required without adapter', 'Not required', 'Not applicable'],
+  ['Client SDKs', 'React, Vue, Vanilla', 'Framework-agnostic', 'Framework-agnostic', 'Framework-agnostic'],
   ['Self-hosted', 'Yes', 'Yes', 'Yes', 'No'],
   ['Licence', 'Open source', 'Open source', 'Open source', 'Commercial'],
 ];
@@ -11,6 +11,10 @@ export default function Comparison() {
   return (
     <section className="mx-auto max-w-5xl px-6 py-16">
       <h2 className="text-center text-3xl font-bold">How it compares</h2>
+      <p className="mx-auto mt-4 max-w-2xl text-center text-fd-muted-foreground">
+        Compare Pipewave with established open-source real-time stacks and hosted
+        alternatives.
+      </p>
       <div className="mt-10 overflow-x-auto">
         <table className="w-full min-w-[40rem] border-collapse text-sm">
           <thead>

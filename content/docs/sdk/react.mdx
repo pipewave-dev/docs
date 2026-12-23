@@ -1,639 +1,682 @@
 ---
 title: "@pipewave/react"
-description: "@pipewave/react provides a PipewaveProvider component, a focused set of hooks for sending and receiving messages, and a visual PipewaveDebugger for React applications."
+description: "Install the Pipewave provider in a React 17+ app and use its hooks to send, receive and track the connection. Includes every signature, default and limit."
 ---
 
-`@pipewave/react` is the React adapter for the Pipewave client SDK: a
-`PipewaveProvider` component manages the connection lifecycle, and a set of hooks —
-for connection status, sending, receiving, and acknowledgment — cover the surface most
-applications need.
+`@pipewave/react` connects a React app to Pipewave. You wrap the app in
+`PipewaveProvider`, then call hooks such as `usePipewaveMessage` and `usePipewaveSend` in
+any component. The connection opens when the first of those components mounts and closes
+after the last one unmounts.
 
-It also ships `PipewaveDebugger`, a visual debugging panel rendered inside the
-provider for inspecting connection state and message traffic during development. See
-the [debug panel guide](/docs/guides/debug-panel/) for a walkthrough.
+It works with React 17 or newer. The API is the same in every version.
+
+## Install
+
+<Tabs items={['npm', 'pnpm', 'yarn', 'bun']}>
+<Tab value="npm">
+
+```bash
+npm install @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="pnpm">
+
+```bash
+pnpm add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="yarn">
+
+```bash
+yarn add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="bun">
+
+```bash
+bun add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+</Tabs>
+
+## Quick start
+
+The backend for this example answers `ECHO_REQ` with `ECHO_RES`, as in the
+[embedded quickstart](/docs/getting-started/quickstart-embedded/).
+
+```tsx title="App.tsx"
+import { useState, type FormEvent } from 'react'
+import {
+  PipewaveProvider,
+  usePipewaveConnectionInfo,
+  usePipewaveMessageHistory,
+  usePipewaveSend,
+} from '@pipewave/react'
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+// Module scope keeps the reference stable. A new object means a new connection.
+const config = {
+  backendEndpoint: 'localhost:8080/pipewave', // no http:// or ws://
+  insecure: true, // http and ws, for local development only
+  getAccessToken: async () => 'alice',
+}
+
+function Echo() {
+  const [text, setText] = useState('')
+  const { isConnected } = usePipewaveConnectionInfo()
+  const { send } = usePipewaveSend()
+  const replies = usePipewaveMessageHistory('ECHO_RES', {
+    decode: (bytes) => decoder.decode(bytes),
+    maxSize: 50,
+  })
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    try {
+      await send({
+        id: crypto.randomUUID(),
+        msgType: 'ECHO_REQ',
+        data: encoder.encode(text),
+      })
+      setText('')
+    } catch (error) {
+      console.error('Not sent', error)
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <input value={text} onChange={(event) => setText(event.target.value)} />
+      <button disabled={!isConnected}>Send</button>
+      <ul>
+        {replies.map((reply) => <li key={reply.id}>{reply.data}</li>)}
+      </ul>
+    </form>
+  )
+}
+
+export default function App() {
+  return (
+    <PipewaveProvider config={config}>
+      <Echo />
+    </PipewaveProvider>
+  )
+}
+```
+
+Before you ship, add the
+[connection banner](/docs/sdk/errors-and-reconnection/#recommended-reconnect-ui) inside the
+provider. Without it, a user who loses the backend for a few seconds stays offline until
+they reload.
 
 ## PipewaveProvider
 
-`PipewaveProvider` manages the Pipewave transport lifecycle and provides connection
-context to all child components.
-
-```tsx
-import { PipewaveProvider, PipewaveModuleConfig } from '@pipewave/react'
-
-const config = new PipewaveModuleConfig({
-    backendEndpoint: 'localhost:8080/pipewave',
-    insecure: true,
-    getAccessToken: async () => localStorage.getItem('auth_token') || '',
-    getInstanceID: async () => localStorage.getItem('pipewave_instance_id') || crypto.randomUUID(),
-    additionalHeaders: async () => ({
-        'X-Tenant-ID': localStorage.getItem('tenant_id') || 'default',
-    }),
-})
-
-function App() {
-    return (
-        <PipewaveProvider config={config}>
-            <YourApp />
-        </PipewaveProvider>
-    )
-}
-```
-
-### Props
+Creates the client and shares it with the hooks below it. The provider itself does not
+connect. A mounted hook does.
 
 | Prop | Type | Required | Description |
 |---|---|---|---|
-| `config` | `PipewaveConfigInput` | Yes | Connection configuration — either a `PipewaveModuleConfig` instance or a plain options object |
-| `eventHandler` | `WebsocketEventHandler` | No | Global connection event callbacks |
-| `children` | `ReactNode` | Yes | Child components |
+| `config` | `PipewaveConfigInput` | Yes | Connection options, listed below |
+| `eventHandler` | `WebsocketEventHandler` | No | Callbacks for connection events. See [event handler](#event-handler) |
+| `children` | `ReactNode` | Yes | Your app |
+
+**Keep `config` and `eventHandler` stable.** Define them at module scope or with
+`useMemo`. The provider builds a new client and a new connection whenever either reference
+changes, so an object written inline reconnects on every render.
+
+Use that to switch users. Make the config depend on the user ID, and the old user's
+connection is replaced:
+
+```tsx
+import { useMemo, type ReactNode } from 'react'
+import { PipewaveProvider } from '@pipewave/react'
+
+interface Props {
+  userId: string
+  fetchToken: (userId: string) => Promise<string>
+  children: ReactNode
+}
+
+export function UserConnection({ userId, fetchToken, children }: Props) {
+  const config = useMemo(
+    () => ({
+      backendEndpoint: 'api.example.com/pipewave',
+      getAccessToken: () => fetchToken(userId),
+    }),
+    [userId, fetchToken], // fetchToken must be stable too
+  )
+
+  return <PipewaveProvider config={config}>{children}</PipewaveProvider>
+}
+```
 
 ### Configuration options
 
-| Property | Type | Required | Default | Description |
-|---|---|---|---|---|
-| `backendEndpoint` | `string` | Yes | — | Backend endpoint without protocol, e.g. `"api.example.com/pipewave"` |
-| `insecure` | `boolean` | No | `false` | Use `ws://` instead of `wss://` |
-| `getAccessToken` | returns a `Promise` of `string` | Yes | — | Returns the current access token before connection bootstrap. Called unconditionally on every bootstrap |
-| `getInstanceID` | returns a `Promise` of `string` | No | internal random ID | Returns the stable client instance ID used as the `X-Pipewave-ID` header |
-| `additionalHeaders` | returns a `Promise` of a header map | No | — | Resolves HTTP headers on demand for Pipewave's HTTP-based transport requests |
-| `enableLongPollingFallback` | `boolean` | No | `true` | Automatically fall back to long polling when WebSocket fails |
-| `heartbeatInterval` | `number` (ms) | No | `30000` | Client heartbeat interval |
-| `retry` | `RetryConfig` | No | `DEFAULT_RETRY_CONFIG` | Reconnect retry settings |
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `backendEndpoint` | `string` | required | Host and optional path, without a scheme: `api.example.com/pipewave` |
+| `getAccessToken` | `() => Promise<string>` | required | Called for every connection attempt. Refresh expired tokens here |
+| `insecure` | `boolean` | `false` | `true` uses `http` and `ws` instead of `https` and `wss` |
+| `enableLongPollingFallback` | `boolean` | `true` | Switch to [long polling](/docs/sdk/errors-and-reconnection/#long-polling) when WebSocket never opens |
+| `retry` | `RetryConfig` | `{ maxRetry: 3, initialRetryDelay: 1000, maxRetryDelay: 5000 }` | Replaces the whole default. See [retry settings](/docs/sdk/core/#retry-settings) |
+| `heartbeatInterval` | `number` | `30000` | Milliseconds between WebSocket heartbeats |
+| `getInstanceID` | `() => Promise<string>` | random per page load | See [instance ID](/docs/sdk/core/#instance-id) before you set it |
+| `additionalHeaders` | `() => Promise<Record<string, string>>` | none | Works only on the same origin, or behind a proxy that allows them. See [additional headers](/docs/sdk/core/#additional-headers) |
 
-`additionalHeaders` is resolved at request time and applies to the HTTP parts of the
-transport stack, including `POST /issue-tmp-token`, `POST /lp`, and `POST /lp-send`.
-It does not imply custom headers on the browser's raw WebSocket upgrade request.
-
-```ts
-import { DEFAULT_RETRY_CONFIG } from '@pipewave/react'
-// { maxRetry: 3, initialRetryDelay: 1000, maxRetryDelay: 5000 }
-
-retry: { ...DEFAULT_RETRY_CONFIG, maxRetry: 10 }
-```
-
-The `config` prop accepts either a constructed `PipewaveModuleConfig` instance or a
-plain options object — both work identically, since the provider converts the plain
-object internally. Use the class form when you want to build the config once outside
-the component tree and reuse it. To convert explicitly, `toPipewaveModuleConfig`
-returns its argument unchanged when it is already a `PipewaveModuleConfig`, so it is
-safe to call on either form.
+The [core reference](/docs/sdk/core/#configuration) explains each option in full.
 
 ### Event handler
 
-Provide global event handlers via the `eventHandler` prop:
+Use `eventHandler` for logging, metrics and notices that are not tied to one component.
+Every callback is optional and must be `async`.
 
 ```tsx
-const eventHandler = {
-    onOpen: async () => {
-        console.log('Pipewave connected')
-    },
-    onClose: async () => {
-        console.log('Pipewave disconnected')
-    },
-    onError: async (error: Event) => {
-        console.error('Pipewave error:', error)
-    },
-    onReconnect: async (attempt: number) => {
-        console.log(`Reconnect attempt #${attempt}`)
-    },
-    onTransportChange: async (transport: 'ws' | 'lp') => {
-        console.log(`Transport switched to: ${transport}`)
-    },
-    onStatusChange: async (status: string) => {
-        console.log(`Status changed to: ${status}`)
-    },
-    onData: async (msg) => {
-        // every decoded frame, before type-based dispatch
-        console.debug('frame', msg.MsgType, msg.Id)
-    },
-    onSend: async (msg) => {
-        console.debug('sent', msg.msgType, msg.id)
-    },
-    onMaxRetry: async (resetRetryCount) => {
-        // retry budget exhausted — offer the user an explicit reconnect
-        toast.error('Connection lost', {
-            action: { label: 'Reconnect', onClick: resetRetryCount },
-        })
-    },
+import type { ReactNode } from 'react'
+import {
+  PipewaveProvider,
+  type PipewaveConfigInput,
+  type WebsocketEventHandler,
+} from '@pipewave/react'
+
+const eventHandler: WebsocketEventHandler = {
+  onStatusChange: async (status) => console.info('status', status),
+  onReconnect: async (attempt) => console.info('reconnect attempt', attempt),
+  onTransportChange: async (transport) => console.info('transport', transport),
+  onData: async (msg) => {
+    if (msg.Error) console.error(msg.MsgType, msg.ReturnToId, msg.Error)
+  },
+}
+
+interface Props {
+  config: PipewaveConfigInput
+  children: ReactNode
+}
+
+export function LoggedProvider({ config, children }: Props) {
+  return (
+    <PipewaveProvider config={config} eventHandler={eventHandler}>
+      {children}
+    </PipewaveProvider>
+  )
 }
 ```
 
-| Property | Description |
-|---|---|
-| `onOpen` | Called when a connection is established |
-| `onClose` | Called when the active transport closes |
-| `onError` | Called on connection error, receives the raw `Event` |
-| `onReconnect` | Called on each reconnect attempt, receives the attempt number |
-| `onTransportChange` | Called when transport switches between WebSocket and long polling |
-| `onStatusChange` | Called whenever connection status changes |
-| `onData` | Called for every decoded frame, before type-based dispatch. Useful for logging or a custom router |
-| `onMaxRetry` | Called when the retry budget is exhausted, receives `resetRetryCount` |
-| `onSend` | Called on every outbound message |
+| Callback | Receives | Fires when |
+|---|---|---|
+| `onOpen` | nothing | The connection opens |
+| `onClose` | nothing | The connection closes |
+| `onError` | `Event` | The browser reports a socket error, or a long poll gets `409`. Other failed HTTP requests do not fire it |
+| `onStatusChange` | `status: string` | The status changes |
+| `onReconnect` | `attempt: number` | A WebSocket retry is scheduled, before its delay |
+| `onMaxRetry` | `resetRetryCount: () => void` | The client gives up and suspends |
+| `onTransportChange` | `'ws' \| 'lp'` | The client falls back to long polling |
+| `onData` | `WebsocketMessage` | Any message or backend error arrives, before the hooks see it |
+| `onSend` | `{ id, msgType, data }` | `send` is called, even if it then rejects |
 
-`onData` and `onSend` fire for every frame in their direction, so keep them cheap —
-they are for logging and metrics, not business logic. `onMaxRetry` is the one that
-changes what a user sees: it hands you `resetRetryCount` so you can surface a
-reconnect affordance instead of leaving the app silently disconnected. Note it fires
-only when the transport is locked; otherwise Pipewave falls back to long polling
-instead — see [long-polling fallback](/docs/architecture/long-polling-fallback/).
+The status update waits for `onOpen`, `onClose` and `onMaxRetry` to finish. Keep them
+short, and do not let them throw, or your components keep showing the old status.
 
-### Provider behavior
-
-- Bootstraps the WebSocket session and falls back to long polling when enabled.
-- Calls `getAccessToken` before connection bootstrap.
-- Forwards `getInstanceID` into the transport so the backend sees a stable client
-  instance ID.
-- Resolves `additionalHeaders` on demand for HTTP-based transport requests.
-- Automatically handles reconnection with exponential backoff.
-- Exposes transport and status updates through context hooks such as
-  `usePipewaveConnectionInfo()`.
+To recover from `SUSPEND`, prefer `resetRetryCount` from
+[`usePipewaveConnectionInfo`](#usepipewaveconnectioninfo). The function passed to
+`onMaxRetry` has no status check, so calling it twice opens two connections.
 
 ## Connection lifecycle
 
-Every Pipewave hook connects on mount and disconnects on unmount. The connection is
-reference-counted: the first hook to mount opens it, and it closes only after the last
-consumer unmounts. Disconnect is deferred by a 3-second grace period, so navigating
-between two screens that both use Pipewave reuses the live connection instead of
-tearing it down and reconnecting.
+Every hook holds one reference to the shared connection while its component is mounted.
+Ten hooks still share one connection. It closes 3 seconds after the last hook unmounts, so
+moving between pages does not reconnect.
 
-You therefore do not need a top-level "keep alive" hook — mount hooks where you need
-them.
+Keep one hook mounted for the whole session. The
+[connection banner](/docs/sdk/errors-and-reconnection/#recommended-reconnect-ui), placed
+directly inside the provider, does this for you. If all hooks unmount while the client is
+retrying or suspended, the next mount starts a second connection attempt and the two
+disconnect each other.
+
+A hook used outside `PipewaveProvider` throws
+`usePipewaveWsApi must be used within PipewaveContextProvider`.
 
 ## Hooks overview
 
-| Hook | Purpose |
+| Hook | Use it to |
 |---|---|
-| [`usePipewave`](#usepipewave) | Generic all-in-one hook for advanced cases |
-| [`usePipewaveSend`](#usepipewavesend) | Send messages without subscribing to responses |
-| [`usePipewaveSendWaitAck`](#usepipewavesendwaitack) | Send and wait for server acknowledgment |
-| [`usePipewaveMessage`](#usepipewavemessage) | Subscribe to incoming messages of a specific type |
-| [`usePipewaveLatestMessage`](#usepipewavelatestmessage) | Store and return the most recently received message |
-| [`usePipewaveMessageHistory`](#usepipewavemessagehistory) | Accumulate a sliding window of received messages |
-| [`usePipewaveConnectionInfo`](#usepipewaveconnectioninfo) | Preferred connection state, transport inspection, and retry reset |
-| [`usePipewaveError`](#usepipewaveerror) | Subscribe to error messages for a specific type |
-| [`usePipewaveResetConnection`](#usepipewaveresetconnection-removed) | Removed — replaced by `usePipewaveConnectionInfo` |
+| [`usePipewaveMessage`](#usepipewavemessage) | Run a handler for each message of one type |
+| [`usePipewaveError`](#usepipewaveerror) | Run a handler for each backend error of one type |
+| [`usePipewaveSend`](#usepipewavesend) | Send messages |
+| [`usePipewaveSendWaitAck`](#usepipewavesendwaitack) | Send a message and wait for the reply |
+| [`usePipewaveLatestMessage`](#usepipewavelatestmessage) | Keep the newest message in state |
+| [`usePipewaveMessageHistory`](#usepipewavemessagehistory) | Keep the last N messages in state |
+| [`usePipewaveConnectionInfo`](#usepipewaveconnectioninfo) | Show the status and recover the connection |
+| [`usePipewave`](#usepipewave) | Do several of these at once |
 
-For new code, prefer the specialized hooks over the generic `usePipewave` hook.
-
-## usePipewave
-
-The generic all-in-one interface for interacting with Pipewave in React components.
-Prefer the specialized hooks below for new code — they are easier to compose and keep
-components less coupled.
-
-```tsx
-import { usePipewave, type OnMessage } from '@pipewave/react'
-import { decode } from '@msgpack/msgpack'
-
-function MyComponent() {
-    const { status, send, resetRetryCount, reconnect } = usePipewave({
-        CHAT_INCOMING_MSG: async (data: Uint8Array, id: string) => {
-            const payload = decode(data) as ChatIncomingMsg
-            // handle message
-        },
-        CHAT_ACK: async (_data: Uint8Array, id: string) => {
-            // handle ack
-        },
-    })
-}
-```
-
-### Signature
-
-```ts
-usePipewave(onMessage?: OnMessage, onDataError?: OnError)
-```
-
-Both parameters are optional. Pass `onMessage` to subscribe to incoming messages by
-type, and `onDataError` to subscribe to error frames by type. Calling `usePipewave()`
-with no arguments is valid — you still get a live connection and `send`.
-
-| Parameter | Type | Description |
-|---|---|---|
-| `onMessage` | `OnMessage` (optional) | Map of message type to handler |
-| `onDataError` | `OnError` (optional) | Map of message type to error handler. Receives the error string rather than bytes |
-
-Handlers are registered as a key-value map where keys are message type strings and
-values are async handler functions:
-
-```ts
-type OnMessage = Record<string, (data: Uint8Array, id: string) => Promise<void>>
-type OnError = Record<string, (data: string, id: string) => Promise<void>>
-```
-
-### Return values
-
-| Property | Type | Description |
-|---|---|---|
-| `status` | `WsStatus` | Connection status |
-| `send` | function | Send a message to the backend, takes `PipewaveSendArgs` |
-| `resetRetryCount` | function | Reset the retry counter and allow reconnect attempts again |
-| `reconnect` | function | Force an immediate reconnect of the active transport |
-
-### Sending messages
-
-Use MessagePack encoding for efficient binary data:
-
-```tsx
-import { encode } from '@msgpack/msgpack'
-
-const { send, status } = usePipewave({
-    CHAT_INCOMING_MSG: async (data, id) => {
-        // ...
-    },
-})
-
-send({
-    id: crypto.randomUUID(),
-    msgType: 'CHAT_SEND_MSG',
-    data: encode({
-        to_user_id: 'user_123',
-        content: 'Hello world',
-    }),
-})
-```
-
-Live example: `AllInOneExample.tsx` in
-`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
-runnable demo of `usePipewave`.
-
-## usePipewaveSend
-
-Send messages without subscribing to incoming messages. Returns `{ send }` only.
-
-```ts
-const { send } = usePipewaveSend()
-await send({ id: 'uuid', msgType: 'MY_TYPE', data: encodedBytes })
-```
-
-Live example: `SendOnlyExample.tsx` in
-`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
-runnable demo of `usePipewaveSend`.
-
-## usePipewaveSendWaitAck
-
-Send a message over WebSocket and wait for server-side acknowledgment before
-continuing.
-
-Prefer HTTP for request-response patterns. HTTP is built around request-response and
-handles timeouts, retries, and error propagation natively. Use
-`usePipewaveSendWaitAck` only when you specifically need to reuse an existing
-WebSocket connection — for example, when the action is tightly coupled to real-time
-events already flowing through that connection. For standalone actions like form
-submissions, order creation, or API calls, a plain `fetch` (or your HTTP client of
-choice) is simpler and more reliable.
-
-### Signature
-
-```ts
-usePipewaveSendWaitAck(timeout: number = 5000)
-```
-
-The timeout is optional and defaults to `5000` ms.
-
-```ts
-const { sendWaitAck } = usePipewaveSendWaitAck(5000) // 5-second timeout
-
-const result = await sendWaitAck({
-    id: crypto.randomUUID(),
-    msgType: 'CREATE_ORDER',
-    data: encodedBytes,
-})
-// result: { ackOk: boolean, data: Uint8Array | null }
-```
-
-| Return field | Description |
-|---|---|
-| `ackOk: true` | Server acknowledged before timeout |
-| `ackOk: false` | Timeout elapsed or send failed |
-| `data` | Payload from the ack response, or `null` on timeout |
-
-The backend sends a response with the same `msgType` and `returnToId` equal to the
-request `id`. The hook subscribes to the ack handler before sending — preventing a
-race condition if the response arrives before the subscription is set up.
-
-This is the application-level ack, not the transport one. Matching `returnToId` to a
-request `id` is entirely separate from the transport-level acknowledgment carried as
-control code `0xCB`, which the SDK handles invisibly — see the
-[wire protocol reference](/docs/reference/wire-protocol/#control-codes-and-the-ack-frame).
-Your backend has to send the response for this mechanism; nothing in the transport
-does it for you.
-
-Use this hook when the action must be sequenced with other real-time WebSocket events
-(trigger an action and react to the server's push response in the same flow), or to
-avoid an extra HTTP round trip when the WebSocket connection is already open and the
-latency difference matters.
-
-```tsx
-async function placeOrder(order: Order) {
-    const { ackOk } = await sendWaitAck({
-        id: crypto.randomUUID(),
-        msgType: 'PLACE_ORDER',
-        data: encode(order),
-    })
-
-    if (!ackOk) {
-        toast.error('Order confirmation timed out — please try again')
-    }
-}
-```
-
-Live example: `RequestResponseExample.tsx` in
-`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
-runnable demo of `usePipewaveSendWaitAck`.
+Handlers and `decode` functions always see the latest props and state, so you do not need
+`useCallback`. The [hooks example](/docs/examples/hooks/) has a runnable page for most
+of them.
 
 ## usePipewaveMessage
 
-Subscribe to incoming messages of a specific type.
+Runs a handler for each incoming message of one type.
 
-```ts
-usePipewaveMessage('CHAT_MSG', async (data: Uint8Array, id: string) => {
-    const decoded = decodeChatMsg(data)
-    // handle message
-})
+```ts title="Signature"
+function usePipewaveMessage(
+  msgType: string,
+  handler: (data: Uint8Array, id: string) => Promise<void>,
+): void
 ```
 
-- The handler is stored internally so it always sees fresh values — you do not need
-  to memoize it.
-- Automatically re-subscribes when `msgType` changes without reconnecting the
-  WebSocket.
-- Connects on mount and disconnects on unmount, like every Pipewave hook (see
-  [Connection lifecycle](#connection-lifecycle) above) — the connection is
-  reference-counted, so mounting several hooks does not open several connections.
-
-Live example: `MessageSubscribeExample.tsx` in
-`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
-runnable demo of `usePipewaveMessage`.
-
-## usePipewaveLatestMessage
-
-Store and return the most recently received message of a given type, with decoding.
-
-```ts
-const latest = usePipewaveLatestMessage<ChatMessage>('CHAT_MSG', {
-    decode: (bytes) => ChatMessage.decode(bytes),
-})
-// latest: { data: ChatMessage, id: string, receivedAt: Date } | null
-```
-
-| Return field | Type | Description |
+| Parameter | Type | Description |
 |---|---|---|
-| `data` | `T` | Decoded message |
-| `id` | `string` | Message ID |
-| `receivedAt` | `Date` | Timestamp when the message was received |
-
-Returns `null` before the first message arrives. The `decode` function does not need
-to be memoized.
-
-Live example: `LatestMessageExample.tsx` in
-`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
-runnable demo of `usePipewaveLatestMessage`.
-
-## usePipewaveMessageHistory
-
-Accumulate a sliding window of received messages with an explicit size limit.
-
-```ts
-const messages = usePipewaveMessageHistory<ChatMessage>('CHAT_MSG', {
-    decode: (bytes) => ChatMessage.decode(bytes),
-    maxSize: 50,
-})
-// messages: an array of { data: T, id: string, receivedAt: Date }
-```
-
-| Option | Required | Description |
-|---|---|---|
-| `decode` | Yes | Function to decode `Uint8Array` into `T` |
-| `maxSize` | Yes | Maximum number of messages to keep; oldest items are dropped first |
-
-`maxSize` is required, so retention behavior is always explicit.
-
-The v1 docs pointed at a `MessageHistoryExample.tsx` live example, but no file by that
-name (or an equivalent) exists in the current example repo — there is no live example
-for this hook to link to.
-
-## usePipewaveConnectionInfo
-
-The preferred way to read detailed connection state.
-
-```ts
-const {
-    status,
-    isConnected,
-    isReconnecting,
-    isSuspended,
-    transport,
-    resetRetryCount,
-} = usePipewaveConnectionInfo()
-```
-
-| Return | Type | Description |
-|---|---|---|
-| `status` | `WsStatus` | Current connection status |
-| `isConnected` | `boolean` | `true` when the connection is ready |
-| `isReconnecting` | `boolean` | `true` while reconnect attempts are in progress |
-| `isSuspended` | `boolean` | `true` when retry attempts are exhausted |
-| `transport` | `'ws'` or `'lp'` | Active transport. See the caveat below |
-| `resetRetryCount` | function | Reset retry state and allow reconnect attempts again |
+| `msgType` | `string` | The type to listen to. Changing it moves the subscription without reconnecting |
+| `handler` | `(data, id) => Promise<void>` | Receives the payload and the ID of the incoming message |
 
 ```tsx
-function ConnectionBadge() {
-    const { status, transport, isSuspended, resetRetryCount } = usePipewaveConnectionInfo()
+import { useState } from 'react'
+import { usePipewaveMessage } from '@pipewave/react'
 
-    return (
-        <div>
-            <span>{status}</span>
-            <span>{transport === 'ws' ? 'WebSocket' : 'Long Polling'}</span>
-            {isSuspended && <button onClick={resetRetryCount}>Retry</button>}
-        </div>
-    )
+export function Unread() {
+  const [count, setCount] = useState(0)
+
+  usePipewaveMessage('NOTIFICATION', async () => {
+    setCount((current) => current + 1)
+  })
+
+  return <span>{count} unread</span>
 }
 ```
 
-`transport` is not fully reactive: it is recomputed only when `status` changes and
-does not subscribe to transport-change events directly. In practice a fallback to
-long polling also moves the status, so a badge like the one above still updates — but
-do not rely on `transport` alone to detect a switch. If you need the exact moment, use
-the `onTransportChange` callback on the provider's event handler (see
-[PipewaveProvider](#pipewaveprovider) above).
-
-Live example: `ConnectionStatusExample.tsx` in
-`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
-runnable demo of `usePipewaveConnectionInfo` (named `ConnectionInfoExample.tsx` in the
-older v1 docs; the file was since renamed).
+An error thrown in the handler becomes an unhandled promise rejection on WebSocket and is
+swallowed on long polling, so catch decode errors yourself.
 
 ## usePipewaveError
 
-Subscribe to error messages for a specific message type.
+Runs a handler when the backend returns an error for a message of this type, including
+rate-limit errors.
 
-```ts
-usePipewaveError('CHAT_MSG', async (error: string, id: string) => {
-    console.error('Backend error:', error)
-})
+```ts title="Signature"
+function usePipewaveError(
+  msgType: string,
+  handler: (error: string, id: string) => Promise<void>,
+): void
 ```
 
-The handler does not need to be memoized.
+| Parameter | Type | Description |
+|---|---|---|
+| `msgType` | `string` | The type you sent |
+| `handler` | `(error, id) => Promise<void>` | Receives the error text. The `id` belongs to the error frame, not to your request |
 
-Live example: `ErrorSubscribeExample.tsx` in
-`pipewave-example/go-embedded-example/02-hooks-demo/frontend-react/src/pages/` is a
-runnable demo of `usePipewaveError`.
+```tsx
+import { useState } from 'react'
+import { usePipewaveError } from '@pipewave/react'
 
-## usePipewaveResetConnection (removed)
+export function OrderError() {
+  const [error, setError] = useState('')
 
-Removed from the supported hook surface. Replace:
+  usePipewaveError('PLACE_ORDER', async (text) => setError(text))
 
-```ts
-const { resetRetryCount } = usePipewaveResetConnection()
+  return error ? <p role="alert">{error}</p> : null
+}
 ```
 
-with:
+To find out which request failed, read `ReturnToId` in the provider's
+[`onData`](#event-handler) callback. See also the
+[backend error codes](/docs/reference/error-codes/).
 
-```ts
-const { resetRetryCount } = usePipewaveConnectionInfo()
+## usePipewaveSend
+
+Returns a function that sends messages.
+
+```ts title="Signature"
+function usePipewaveSend(): {
+  send: (args: { id: string; msgType: string; data: Uint8Array }) => Promise<void>
+}
+```
+
+| Field of `args` | Description |
+|---|---|
+| `id` | A unique ID, up to 255 bytes. The backend drops an ID it has already seen from this client in the last 2 minutes |
+| `msgType` | A non-empty type name that your backend handles, up to 255 bytes |
+| `data` | The payload as bytes. Any encoding works |
+
+`send` keeps the same reference between renders. Its promise resolves when the message
+leaves the client, which does not prove delivery. It rejects while the client is not
+connected, and nothing is queued for later.
+
+```tsx
+import { usePipewaveConnectionInfo, usePipewaveSend } from '@pipewave/react'
+
+export function LikeButton({ postId }: { postId: string }) {
+  const { isConnected } = usePipewaveConnectionInfo()
+  const { send } = usePipewaveSend()
+
+  const like = () =>
+    send({
+      id: crypto.randomUUID(),
+      msgType: 'LIKE',
+      data: new TextEncoder().encode(postId),
+    }).catch((error) => console.error('Not sent', error))
+
+  return <button disabled={!isConnected} onClick={like}>Like</button>
+}
+```
+
+[Send errors](/docs/sdk/errors-and-reconnection/#send-errors) lists every reason for a
+rejection.
+
+## usePipewaveSendWaitAck
+
+Returns a function that sends a message and waits for the reply that the backend's
+`HandleMessage` returns.
+
+```ts title="Signature"
+function usePipewaveSendWaitAck(timeout?: number): {
+  sendWaitAck: (args: { id: string; msgType: string; data: Uint8Array }) =>
+    Promise<{ ackOk: boolean; data: Uint8Array | null }>
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `timeout` | `number` | `5000` | Milliseconds to wait for the reply |
+
+| Result | Meaning |
+|---|---|
+| `{ ackOk: true, data }` | The reply arrived. `data` is its payload |
+| `{ ackOk: false, data: null }` | The time ran out, the send failed, or the backend returned an error |
+
+```tsx
+import { useState } from 'react'
+import { usePipewaveSendWaitAck } from '@pipewave/react'
+
+export function PlaceOrder({ sku }: { sku: string }) {
+  const [result, setResult] = useState('')
+  const { sendWaitAck } = usePipewaveSendWaitAck(3000)
+
+  async function placeOrder() {
+    const { ackOk, data } = await sendWaitAck({
+      id: crypto.randomUUID(),
+      msgType: 'PLACE_ORDER',
+      data: new TextEncoder().encode(sku),
+    })
+    setResult(ackOk && data ? new TextDecoder().decode(data) : 'No confirmation')
+  }
+
+  return <button onClick={placeOrder}>Order {result}</button>
+}
+```
+
+- **It never rejects.** Check `ackOk`.
+- **The reply must have the same `msgType`.** The backend links it to your `id` by itself,
+  so `HandleMessage` only has to return the type it received. If it returns another type,
+  the call times out.
+- **A backend error is reported late and without a reason.** The text goes to
+  `usePipewaveError`, and this call waits for the full timeout.
+- **Retry with a new `id`.** The backend drops the old one as a duplicate. The first
+  attempt may have been processed, so make the operation safe to repeat.
+
+For a plain request that does not depend on the live connection, `fetch` is simpler. The
+other kind of acknowledgement, where the backend waits for the client, needs no client
+code. The [acknowledgements guide](/docs/guides/acknowledgements/) covers both.
+
+## usePipewaveLatestMessage
+
+Keeps the most recent message of one type in state.
+
+```ts title="Signature"
+function usePipewaveLatestMessage<T>(
+  msgType: string,
+  options: { decode: (bytes: Uint8Array) => T },
+): { data: T; id: string; receivedAt: Date } | null
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `msgType` | `string` | The type to keep |
+| `options.decode` | `(bytes: Uint8Array) => T` | Turns the payload into your type |
+
+Returns `null` until the first message arrives.
+
+```tsx
+import { usePipewaveLatestMessage } from '@pipewave/react'
+
+export function Price({ symbol }: { symbol: string }) {
+  const price = usePipewaveLatestMessage(`PRICE_${symbol}`, {
+    decode: (bytes) => Number(new TextDecoder().decode(bytes)),
+  })
+
+  return <span>{price ? price.data.toFixed(2) : 'Waiting for a price'}</span>
+}
+```
+
+The old value stays when `msgType` changes. Give the component a `key` to start fresh, as
+in `<Price key={symbol} symbol={symbol} />`.
+
+## usePipewaveMessageHistory
+
+Keeps the last messages of one type in state, oldest first.
+
+```ts title="Signature"
+function usePipewaveMessageHistory<T>(
+  msgType: string,
+  options: { decode: (bytes: Uint8Array) => T; maxSize: number },
+): Array<{ data: T; id: string; receivedAt: Date }>
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `msgType` | `string` | The type to collect |
+| `options.decode` | `(bytes: Uint8Array) => T` | Turns the payload into your type |
+| `options.maxSize` | `number` | Required. The oldest messages are dropped beyond this number |
+
+```tsx
+import { usePipewaveMessageHistory } from '@pipewave/react'
+
+export function Room({ roomId }: { roomId: string }) {
+  const messages = usePipewaveMessageHistory(`ROOM_${roomId}`, {
+    decode: (bytes) => new TextDecoder().decode(bytes),
+    maxSize: 100,
+  })
+
+  return (
+    <ul>
+      {messages.map((message) => <li key={message.id}>{message.data}</li>)}
+    </ul>
+  )
+}
+```
+
+The list starts empty at each mount; it does not load earlier messages. As with the
+previous hook, use a `key` to clear it when `msgType` changes:
+`<Room key={roomId} roomId={roomId} />`.
+
+## usePipewaveConnectionInfo
+
+Returns the connection status and the function that recovers a suspended connection.
+
+```ts title="Signature"
+function usePipewaveConnectionInfo(): {
+  status: WsStatus
+  isConnected: boolean
+  isReconnecting: boolean
+  isSuspended: boolean
+  transport: 'ws' | 'lp'
+  resetRetryCount: () => void
+}
+```
+
+| Return value | Description |
+|---|---|
+| `status` | One of the [status values](#connection-status-values) |
+| `isConnected` | `true` when the status is `READY` |
+| `isSuspended` | `true` when the client gave up. Offer `resetRetryCount` |
+| `isReconnecting` | Stays `false` in %SDK_VERSION%. Use `!isConnected && !isSuspended` for a "connecting" label |
+| `transport` | `'ws'` or `'lp'`. Refreshed when the status changes, which includes a fallback to long polling |
+| `resetRetryCount` | Leaves `SUSPEND` and connects again. Does nothing in other states |
+
+```tsx
+import { usePipewaveConnectionInfo } from '@pipewave/react'
+
+export function ConnectionBadge() {
+  const { isConnected, isSuspended, transport, resetRetryCount } =
+    usePipewaveConnectionInfo()
+
+  if (isSuspended) return <button onClick={resetRetryCount}>Retry</button>
+  if (!isConnected) return <span>Connecting</span>
+  return <span>{transport === 'ws' ? 'WebSocket' : 'Long polling'}</span>
+}
+```
+
+## usePipewave
+
+Combines a status, several message handlers and `send` in one hook. The hooks above are
+easier to read when a component needs only one of them.
+
+```ts title="Signature"
+type OnMessage = Record<string, (data: Uint8Array, id: string) => Promise<void>>
+type OnError = Record<string, (error: string, id: string) => Promise<void>>
+
+function usePipewave(onMessage?: OnMessage, onDataError?: OnError): {
+  status: WsStatus
+  send: (args: { id: string; msgType: string; data: Uint8Array }) => Promise<void>
+  resetRetryCount: () => void
+  reconnect: () => void
+}
+```
+
+| Parameter | Description |
+|---|---|
+| `onMessage` | Handlers keyed by message type. You can write the object inline |
+| `onDataError` | Error handlers keyed by message type |
+
+| Return value | Description |
+|---|---|
+| `status` | One of the [status values](#connection-status-values) |
+| `send` | Same as [`usePipewaveSend`](#usepipewavesend) |
+| `resetRetryCount` | Leaves `SUSPEND` and connects again |
+| `reconnect` | Closes the connection and opens a new one, for example to use a new access token. Call it only while the status is `READY`. It [does not recover](/docs/sdk/errors-and-reconnection/#resetretrycount-or-reconnect) a suspended connection |
+
+```tsx
+import { useState } from 'react'
+import { usePipewave, WsStatus } from '@pipewave/react'
+
+export function Ping() {
+  const [log, setLog] = useState<string[]>([])
+  const add = (line: string) => setLog((lines) => [...lines, line])
+
+  const { status, send } = usePipewave(
+    { PING: async (data) => add(new TextDecoder().decode(data)) },
+    { PING: async (error) => add(`Error: ${error}`) },
+  )
+
+  const ping = () =>
+    send({
+      id: crypto.randomUUID(),
+      msgType: 'PING',
+      data: new TextEncoder().encode('ping'),
+    }).catch(() => add('Not sent'))
+
+  return (
+    <>
+      <button disabled={status !== WsStatus.READY} onClick={ping}>Ping</button>
+      <pre>{log.join('\n')}</pre>
+    </>
+  )
+}
 ```
 
 ## Connection status values
 
-`WsStatus` is exported as a runtime value, not merely a type —
-`import { WsStatus } from '@pipewave/react'`.
+`WsStatus` is an enum you can import from `@pipewave/react`. Each value is a string equal
+to its name.
 
-| Status | Description |
+| Value | Meaning |
 |---|---|
-| `'NOT_READY'` | Initial state, before the first connection attempt completes |
-| `'READY'` | Transport connected and ready |
-| `'RECONNECTING'` | Attempting to reconnect after connection loss |
-| `'SUSPEND'` | Retry budget exhausted and connection suspended |
-| `'ERROR'` | The browser does not support WebSocket |
+| `NOT_READY` | Not connected: before the first connection, between retries, or after the last hook unmounted |
+| `READY` | Connected |
+| `SUSPEND` | The client gave up. Call `resetRetryCount()` |
+| `RECONNECTING`, `ERROR` | Not reported by the hooks in normal use. Do not build UI on them |
 
-```tsx
-const {
-    isConnected,
-    isReconnecting,
-    isSuspended,
-    resetRetryCount,
-} = usePipewaveConnectionInfo()
-
-<button disabled={!isConnected}>Send</button>
-{isReconnecting && <span>Reconnecting...</span>}
-{isSuspended && <button onClick={resetRetryCount}>Retry</button>}
-```
-
-## Shared types
-
-### PipewaveSendArgs
-
-```ts
-interface PipewaveSendArgs {
-    id: string
-    msgType: string
-    data: Uint8Array
-}
-```
-
-| Field | Type | Description |
-|---|---|---|
-| `id` | `string` | Unique message ID. Use `crypto.randomUUID()` |
-| `msgType` | `string` | Message type string matching your backend handler |
-| `data` | `Uint8Array` | Binary payload. Use `encode()` from `@msgpack/msgpack` |
-
-### WebsocketMessage
-
-The decoded message your handlers receive:
-
-```ts
-interface WebsocketMessage {
-    Id: string
-    ReturnToId: string
-    MsgType: string
-    Data: Uint8Array
-    Error: string
-}
-```
-
-| Field | Type | Description |
-|---|---|---|
-| `Id` | `string` | Unique message identifier |
-| `ReturnToId` | `string` | The `Id` of the request this frame responds to |
-| `MsgType` | `string` | Message type for routing |
-| `Data` | `Uint8Array` | Binary payload |
-| `Error` | `string` | Error message, empty when there is none |
-
-The wire frame also carries an optional ACK id, which the transport acknowledges
-automatically — it is absent from `WebsocketMessage`. See the
-[wire protocol reference](/docs/reference/wire-protocol/) for the full frame layout
-and the reserved control codes.
-
-### PipewaveAckResult
-
-Returned by `usePipewaveSendWaitAck`:
-
-```ts
-interface PipewaveAckResult {
-    ackOk: boolean
-    data: Uint8Array | null
-}
-```
-
-| Field | Description |
-|---|---|
-| `ackOk` | `true` when the server acknowledged before the timeout |
-| `data` | Payload from the ack response, or `null` on timeout |
-
-### createPipewaveSchema and MessageCodec
-
-A type-safe registry pairing each message type with its encoder and decoder, so
-payload types are checked at compile time instead of asserted at every call site.
-
-```ts
-interface MessageCodec<T> {
-    encode: (data: T) => Uint8Array
-    decode: (bytes: Uint8Array) => T
-}
-```
-
-```tsx
-import { createPipewaveSchema } from '@pipewave/react'
-import { encode, decode } from '@msgpack/msgpack'
-
-export const schema = createPipewaveSchema({
-    CHAT_MSG: {
-        encode: (m: ChatMsg) => encode(m),
-        decode: (b) => decode(b) as ChatMsg,
-    },
-    USER_STATUS: {
-        encode: (s: UserStatus) => encode(s),
-        decode: (b) => decode(b) as UserStatus,
-    },
-})
-
-// then, with the cast living in one place instead of every handler:
-send({ id: crypto.randomUUID(), msgType: 'CHAT_MSG', data: schema.CHAT_MSG.encode(msg) })
-```
-
-`createPipewaveSchema` is an identity function at runtime — its whole value is
-inference. It buys you one place to change a payload shape, rather than a scattered
-set of type assertions that go stale silently.
+[Errors and reconnection](/docs/sdk/errors-and-reconnection/) explains when each change
+happens.
 
 ## PipewaveErrorBoundary
 
-A React error boundary that catches render errors in the component tree.
-
-```tsx
-import { PipewaveErrorBoundary } from '@pipewave/react'
-
-<PipewaveErrorBoundary fallback={<div>Connection error occurred</div>}>
-    <MyApp />
-</PipewaveErrorBoundary>
-```
+A general React error boundary. It shows `fallback` when a child throws while rendering.
 
 | Prop | Type | Description |
 |---|---|---|
-| `fallback` | `ReactNode` | UI displayed when an error is caught |
-| `children` | `ReactNode` | Protected component subtree |
+| `fallback` | `ReactNode` | Shown after an error. It does not receive the error |
+| `children` | `ReactNode` | The part of the app to protect |
+
+```tsx
+import type { ReactNode } from 'react'
+import { PipewaveErrorBoundary } from '@pipewave/react'
+
+export function SafeChat({ children }: { children: ReactNode }) {
+  return (
+    <PipewaveErrorBoundary fallback={<p>The chat could not be displayed.</p>}>
+      {children}
+    </PipewaveErrorBoundary>
+  )
+}
+```
+
+It does not catch connection problems, rejected `send` calls or errors in message
+handlers. It has no reset; change its `key` to render the children again.
+
+## Next.js and server rendering
+
+The hooks connect in effects, so nothing connects on the server, and the first render has
+the status `NOT_READY`. The package has no `'use client'` directive, so add one to your own
+file:
+
+```tsx title="app/pipewave-client.tsx"
+'use client'
+
+import type { ReactNode } from 'react'
+import { PipewaveProvider } from '@pipewave/react'
+
+const config = {
+  backendEndpoint: 'api.example.com/pipewave',
+  getAccessToken: async () => localStorage.getItem('token') ?? '',
+}
+
+export function PipewaveClient({ children }: { children: ReactNode }) {
+  return <PipewaveProvider config={config}>{children}</PipewaveProvider>
+}
+```
+
+- `getAccessToken` runs only in the browser, so it can use `localStorage`.
+- `getInstanceID` also runs on the server, when the provider renders. Guard it as shown in
+  [instance ID](/docs/sdk/core/#instance-id).
+- `PipewaveDebugger` cannot render on the server. The
+  [debug panel guide](/docs/guides/debug-panel/#server-rendering) shows how to load it in
+  the browser only.
+
+## All exports
+
+- **Components:** `PipewaveProvider`, `PipewaveErrorBoundary`,
+  [`PipewaveDebugger`](/docs/guides/debug-panel/)
+- **Hooks:** the eight listed [above](#hooks-overview)
+- **Hook types:** `OnMessage`, `OnError`
+- **Debug panel types:** `PipewaveDebuggerProps`, `DecoderDef`, `DecoderContext`,
+  `DecoderOutput`
+- **From core:** `WsStatus`, `DEFAULT_RETRY_CONFIG`, `PipewaveModuleConfig`,
+  `toPipewaveModuleConfig`, `createPipewaveSchema`, and the types `MessageCodec`,
+  `PipewaveConfigInput`, `PipewaveModuleConfigProps`, `RetryConfig`,
+  `WebsocketEventHandler`
+
+`PipewaveSendArgs`, `PipewaveAckResult` and `WebsocketMessage` are not re-exported. Import
+them from `@pipewave/core`, after adding it to your dependencies at the same version.
+[Codecs](/docs/sdk/core/#codecs) shows how to use `MessageCodec`.
 
 ## Related
 
-- [Debug panel guide](/docs/guides/debug-panel/)
-- [Vue SDK](/docs/sdk/vue/)
-- [Core client](/docs/sdk/core/)
-- [Wire protocol reference](/docs/reference/wire-protocol/)
+- [Errors and reconnection](/docs/sdk/errors-and-reconnection/)
+- [Debug panel](/docs/guides/debug-panel/)
+- [Hooks example](/docs/examples/hooks/) and [chat example](/docs/examples/chat/)
+- [Core reference](/docs/sdk/core/)

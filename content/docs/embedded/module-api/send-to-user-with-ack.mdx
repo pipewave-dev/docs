@@ -1,25 +1,92 @@
 ---
 title: "SendToUserWithAck"
-description: SendToUserWithAck sends a message to all of a user's sessions and resolves as acknowledged as soon as any single session confirms receipt.
+description: SendToUserWithAck sends a message to all connected sessions of a user and returns as soon as one of them confirms it. Experimental, with no storage for clients that are reconnecting.
 ---
 
-`SendToUserWithAck` sends to every active session of a user and waits for
-acknowledgment, returning as soon as any one of the user's sessions responds. Use it
-when a user may have multiple tabs or devices open but confirmation from just one is
-sufficient.
+`SendToUserWithAck` sends a message to all connected sessions of a user and returns when the
+first of them confirms it, or when the timeout passes. Use it when it is enough that the message
+reached the user on any device.
 
-```go
-acked, aErr := h.i.Services().SendToUserWithAck(ctx, "user-123", "payment_update", payload, 5*time.Second)
+<Callout type="info" title="Experimental">
+
+This method may be changed or removed in a later version. If you need a stable alternative, list
+the sessions with [GetUserSessions](/docs/embedded/module-api/get-user-sessions/) and call
+[SendToSessionWithAck](/docs/embedded/module-api/send-to-session-with-ack/).
+
+</Callout>
+
+## Signature
+
+```go title="Signature"
+SendToUserWithAck(ctx context.Context, userID string, msgType string, payload []byte, timeout time.Duration) (acked bool, aErr aerror.AError)
 ```
 
-Returns `acked = true` as soon as any session responds. Useful when the user may have multiple tabs/devices but you only need confirmation from one.
+## Parameters
 
-> `SendToUserWithAck` is still considered experimental.
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the lookup and publishing. **Cancelling it does not end the wait**, only `timeout` does |
+| `userID` | `string` | The recipient |
+| `msgType` | `string` | Message type the client listens for, 1 to 255 bytes |
+| `payload` | `[]byte` | Content of the message. **Must not be nil** |
+| `timeout` | `time.Duration` | Longest time to wait for the first confirmation |
 
-`@pipewave/react` and `@pipewave/core` handle the underlying acknowledgment handshake automatically — you only need to reach for the wire-level details if you are writing a client SDK by hand, in which case consult the [wire protocol reference](/docs/reference/wire-protocol/) directly rather than this page. That page documents the current ACK framing (control frame `0xCB`, carried through the `id` / `responseToId` / `ackId` fields).
+## Returns
 
-## Behavior
+| Result | Meaning |
+|---|---|
+| `true, nil` | At least one session confirmed the message. You do not learn which one |
+| `false, nil` | No session confirmed it in time, or the user has no session |
+| `false, ErrUnexpectedDatabase` | The sessions could not be read. Nothing was sent |
 
-- ACK completion can resolve across containers.
-- If one of the user's sessions is reconnecting, Pipewave may buffer the message for later delivery.
-- During `transferring` shutdown handoff, callers can still observe `acked = false` even when the message has been preserved for the reconnecting session.
+A nil `payload` panics when the user has a session on another instance.
+
+## Behaviour
+
+| User state | Result | Message |
+|---|---|---|
+| At least one connected session | `true` on the first confirmation | Delivered to all connected sessions |
+| Only reconnecting sessions | `false`, at once or after `timeout` | Dropped |
+| No session | `false` at once | Dropped. There is no push option |
+
+- It never stores messages. After `false`, send again with
+  [SendToUser](/docs/embedded/module-api/send-to-user/) if the message should be kept for a client
+  that is reconnecting, or to add a push notification.
+- The confirmation finds its way back when the session is on another instance.
+- When this instance runs [Shutdown](/docs/embedded/module-api/shutdown/), waiting calls end
+  early and can return `true` although nothing was confirmed.
+
+## Example
+
+```go title="security_alert.go"
+package app
+
+import (
+    "context"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// AlertUser tries the live connection first and falls back to email.
+func AlertUser(ctx context.Context, pw pipewave.ModuleDelivery, userID string, alert []byte, sendEmail func(context.Context, string) error) error {
+    acked, aErr := pw.Services().SendToUserWithAck(ctx, userID, "SECURITY_ALERT", alert, 5*time.Second)
+    if aErr == nil && acked {
+        return nil
+    }
+    return sendEmail(ctx, userID)
+}
+```
+
+## Notes
+
+- Inside [HandleMessage](/docs/embedded/handle-message/), do not wait for the user who sent the
+  message. If their only session is the sending WebSocket, the call always times out.
+- With the DynamoDB repository, only sessions on the calling instance are reached. See
+  [known limits](/docs/embedded/configuration/#dynamodb).
+
+## Related
+
+- [Acknowledgements guide](/docs/guides/acknowledgements/)
+- [SendToSessionWithAck](/docs/embedded/module-api/send-to-session-with-ack/)
+- [Compare all send methods](/docs/embedded/setup/#which-sends-wait-for-a-reconnecting-client)

@@ -1,171 +1,504 @@
 ---
 title: "@pipewave/core"
-description: "@pipewave/core is the framework-agnostic client runtime, transport, and schema layer underneath every other JavaScript SDK package, useful directly when building a custom framework adapter."
+description: "Full reference for @pipewave/core: configuration options, the createPipewave client, status values, errors, codecs and the runtime for custom adapters."
 ---
 
-`@pipewave/core` is the framework-neutral client that powers the React hooks, the Vue
-composables, and the `@pipewave/vanilla` re-export. It provides connection management,
-transport selection, and message encoding without any framework dependency.
+`@pipewave/core` is the client that every other Pipewave package is built on. Call
+`createPipewave(config)` to get a client with `connect`, `send` and `on*` methods. This
+page is the full reference for that client and for the configuration object that all
+packages share.
 
-Use it directly when you are writing your own framework adapter, or when your
-framework has no dedicated Pipewave package.
+Most apps should install an [adapter](/docs/sdk/choosing-a-package/) instead. Use core
+directly to write your own adapter, or for its types.
 
-## When to use it directly
+## Install
 
-| Situation | Use |
-|---|---|
-| React app | [`@pipewave/react`](/docs/sdk/react/) — hooks handle lifecycle and re-render for you |
-| Vue app | [`@pipewave/vue`](/docs/sdk/vue/) |
-| No framework, or a framework with no adapter | `@pipewave/core` (or [`@pipewave/vanilla`](/docs/sdk/vanilla/), which re-exports it) |
-| Writing your own framework adapter | `@pipewave/core`, specifically `createPipewaveRuntime` |
+```bash
+npm install @pipewave/core@%SDK_VERSION%
+```
 
-Using core inside React works, but you take on connection lifecycle and re-rendering
-yourself — the hooks exist precisely to remove that.
+## Quick start
 
-## Creating a client
-
-```ts
+```ts title="echo.ts"
 import { createPipewave } from '@pipewave/core'
 
 const pw = createPipewave({
-    backendEndpoint: 'api.example.com/pipewave',
-    getAccessToken: async () => localStorage.getItem('token') ?? '',
-})
-```
-
-The argument is a `PipewaveConfigInput` — a plain object as above, or a
-`PipewaveModuleConfig` instance.
-
-`createPipewaveClient` is an alias for `createPipewave`. They are the same function;
-prefer `createPipewave`.
-
-Unlike the React provider, nothing connects automatically — you call `connect()`
-yourself.
-
-## Complete example
-
-```ts
-import { createPipewave, WsStatus } from '@pipewave/core'
-import { encode, decode } from '@msgpack/msgpack'
-
-const pw = createPipewave({
-    backendEndpoint: 'api.example.com/pipewave',
-    getAccessToken: async () => localStorage.getItem('token') ?? '',
+  backendEndpoint: 'localhost:8080/pipewave', // no http:// or ws://
+  insecure: true, // http and ws, for local development only
+  getAccessToken: async () => 'alice',
 })
 
-// Subscriptions return an unsubscribe function
-const offMessage = pw.onMessage('CHAT_INCOMING_MSG', async (data, id) => {
-    const payload = decode(data) as { from_user_id: string; content: string }
-    renderMessage(payload)
+// Subscribe before connecting, so no message is missed.
+pw.onMessage('ECHO_RES', async (data) => {
+  console.log(new TextDecoder().decode(data))
 })
 
-const offStatus = pw.onStatusChange(async (status) => {
-    updateBadge(status)
-})
-
-const offMaxRetry = pw.onMaxRetry(async (resetRetryCount) => {
-    showReconnectButton(resetRetryCount)
+pw.onStatusChange(async (status) => {
+  if (status !== 'READY') return
+  await pw.send({
+    id: crypto.randomUUID(),
+    msgType: 'ECHO_REQ',
+    data: new TextEncoder().encode('hi'),
+  })
 })
 
 pw.connect()
+```
 
-async function sendMessage(content: string) {
-    await pw.send({
-        id: crypto.randomUUID(),
-        msgType: 'CHAT_SEND_MSG',
-        data: encode({ to_user_id: 'user_123', content }),
-    })
-}
+## createPipewave
 
-// On teardown
-function destroy() {
-    offMessage()
-    offStatus()
-    offMaxRetry()
-    pw.disconnect()
+Creates a client. `createPipewaveClient` is the same function under another name.
+
+```ts title="Signature"
+function createPipewave(config: PipewaveConfigInput): PipewaveClient
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `config` | `PipewaveConfigInput` | A plain options object or a `PipewaveModuleConfig`. See [configuration](#configuration) |
+
+Returns a [`PipewaveClient`](#client-methods). The client opens no connection until you
+call `connect()`, with one exception: in a tab that has already fallen back to
+[long polling](/docs/sdk/errors-and-reconnection/#long-polling), creating the client
+starts polling at once.
+
+Create one client per signed-in user and share it. Two clients are two connections.
+
+## Configuration
+
+Every package takes this object: the `config` prop in React, the argument of
+`createPipewavePlugin` in Vue, and the argument of `createPipewave` here.
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `backendEndpoint` | `string` | required | Host and optional path, without a scheme or trailing slash: `api.example.com/pipewave`. The SDK adds the scheme, so `https://api.example.com` becomes `https://https://api.example.com` and fails |
+| `getAccessToken` | `() => Promise<string>` | required | Returns the token sent as `Authorization: Bearer <token>`. Called for every connection attempt. On long polling, called for every poll and every send |
+| `insecure` | `boolean` | `false` | `true` uses `http` and `ws`. `false` uses `https` and `wss` |
+| `enableLongPollingFallback` | `boolean` | `true` | Switch to long polling when WebSocket never opens. See [long polling](/docs/sdk/errors-and-reconnection/#long-polling) |
+| `retry` | `RetryConfig` | `DEFAULT_RETRY_CONFIG` | See [retry settings](#retry-settings) |
+| `heartbeatInterval` | `number` | `30000` | Milliseconds between WebSocket heartbeats. Keep it below the backend's `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` (60 seconds by default), or the server counts the user as offline |
+| `getInstanceID` | `() => Promise<string>` | random per page load | Identifies this client session. See [instance ID](#instance-id) |
+| `additionalHeaders` | `() => Promise<Record<string, string>>` | none | Extra headers for the HTTP requests. See [additional headers](#additional-headers) |
+
+For the server image, which serves the client API at the root, `backendEndpoint` has no
+path: `localhost:8080`.
+
+`getAccessToken` is where token refresh belongs. If it rejects, or the backend rejects the
+token, the client goes to `SUSPEND` without retrying. See
+[expired tokens](/docs/sdk/errors-and-reconnection/#expired-tokens).
+
+### Retry settings
+
+```ts title="Signature"
+interface RetryConfig {
+  maxRetry: number // failed attempts before giving up
+  initialRetryDelay: number // ms, doubles after each attempt
+  maxRetryDelay: number // ms, upper limit for the delay
 }
 ```
 
-Every `on*` method returns its own unsubscribe function. Call them on teardown —
-unlike the hooks, nothing cleans up for you.
+`DEFAULT_RETRY_CONFIG` is `{ maxRetry: 3, initialRetryDelay: 1000, maxRetryDelay: 5000 }`.
+Your object replaces it completely, so spread it to change one field:
 
-## Method reference
+```ts
+import { createPipewave, DEFAULT_RETRY_CONFIG } from '@pipewave/core'
 
-### Connection control
+export const pw = createPipewave({
+  backendEndpoint: 'api.example.com/pipewave',
+  getAccessToken: async () => localStorage.getItem('token') ?? '',
+  retry: { ...DEFAULT_RETRY_CONFIG, maxRetry: 10 },
+})
+```
 
-| Method | Description |
-|---|---|
-| `connect()` | Open the connection. Reference-counted, so nested calls are safe |
-| `disconnect()` | Release one reference; closes after a 3-second grace period when the last one goes |
-| `reconnect()` | Force an immediate reconnect of the active transport |
-| `resetRetryCount()` | Clear the retry counter after the budget is exhausted, allowing attempts again |
+`maxRetry` counts failed attempts, not reconnects: 3 means three attempts, and 1 means the
+client never reconnects by itself. There is no jitter. These settings apply to WebSocket
+only.
 
-### State
+### Instance ID
+
+The backend identifies a session by user and instance ID, and keeps one connection for
+each pair. By default the SDK generates a random ID for each page load, so a reload is a
+new session and does not receive messages that were
+[buffered](/docs/architecture/reconnect-replay/) for the old one.
+
+To keep the session across reloads, return the same ID after a reload. Each tab still
+needs its own ID, because two tabs with one ID keep disconnecting each other. That rules
+out `localStorage`. Plain `sessionStorage` is not enough either, because browsers copy it
+when the user duplicates a tab. Store the ID only while the page is unloading:
+
+```ts title="instance-id.ts"
+const KEY = 'my_app_instance_id'
+
+let instanceId: string | undefined
+
+if (typeof window !== 'undefined') {
+  instanceId = sessionStorage.getItem(KEY) ?? crypto.randomUUID()
+  sessionStorage.removeItem(KEY)
+  window.addEventListener('pagehide', () => {
+    if (instanceId) sessionStorage.setItem(KEY, instanceId)
+  })
+  window.addEventListener('pageshow', () => sessionStorage.removeItem(KEY))
+}
+
+export const getInstanceID = async () => instanceId ?? ''
+```
+
+`getInstanceID` is called once, when the client is created. In an app that renders on the
+server this also happens on the server, so do not read `window` without a check.
+
+For anonymous users the backend issues the instance ID and the SDK uses that one instead.
+
+### Additional headers
+
+`additionalHeaders` is called for each HTTP request: `/issue-tmp-token`, `/lp` and
+`/lp-send`. Browsers cannot set headers on the WebSocket upgrade, so it does not apply
+there. It cannot replace `Authorization` or `X-Pipewave-ID`.
+
+If the page and the backend have different origins, the backend's CORS response allows only
+`Content-Type`, `Authorization` and `X-Pipewave-ID`. Any other header makes the browser
+block the request, and the client cannot connect. Use custom headers only when both share
+an origin, or behind a proxy that sets its own CORS headers.
+
+### PipewaveModuleConfig
+
+A class form of the same options with the defaults filled in. Every API that takes a
+config accepts either form.
+
+```ts title="Signature"
+class PipewaveModuleConfig {
+  constructor(props: PipewaveModuleConfigProps)
+}
+
+function toPipewaveModuleConfig(config: PipewaveConfigInput): PipewaveModuleConfig
+```
+
+`toPipewaveModuleConfig` returns its argument unchanged if it is already an instance.
+
+## Client methods
+
+### Connection
 
 | Method | Returns | Description |
 |---|---|---|
-| `getStatus()` | `WsStatus` | Current status. A snapshot — subscribe with `onStatusChange` for updates |
-| `getTransport()` | `'ws'` or `'lp'` | Active transport |
+| `connect()` | `void` | Takes a reference and opens the connection if this is the first one. Returns before the connection is open |
+| `disconnect()` | `void` | Releases a reference. When none are left, the connection closes after 3 seconds |
+| `resetRetryCount()` | `void` | Leaves `SUSPEND` and connects again. Does nothing in any other status |
+| `reconnect()` | `void` | Closes the current connection and opens a new one, for example to pick up a new access token. Call it only while the status is `READY` |
+| `getStatus()` | `WsStatus` | The [current status](#wsstatus) |
+| `getTransport()` | `'ws' \| 'lp'` | The active transport |
 
-### Messaging
+**Balance your calls.** Each `connect()` needs exactly one `disconnect()`. One extra
+`disconnect()` leaves the socket open and makes the next `connect()` do nothing.
 
-| Method | Description |
+**Keep one reference for as long as you use the client.** If the count drops to zero and
+rises again while the client is retrying or suspended, `connect()` starts a second
+connection attempt next to the pending one. The two sockets then replace each other in a
+loop.
+
+**`reconnect()` is not immediate** on WebSocket. The new socket opens after
+`initialRetryDelay`. It also does not recover a suspended client: see
+[resetRetryCount or reconnect](/docs/sdk/errors-and-reconnection/#resetretrycount-or-reconnect).
+
+### send
+
+Sends one message.
+
+```ts title="Signature"
+send(args: PipewaveSendArgs): Promise<void>
+
+interface PipewaveSendArgs {
+  id: string
+  msgType: string
+  data: Uint8Array
+}
+```
+
+| Field | Description |
 |---|---|
-| `send(args)` | Returns a `Promise<void>`. Takes `PipewaveSendArgs` |
-| `sendWaitAck(args, timeout?)` | Returns a `Promise<PipewaveAckResult>`. Timeout defaults to `5000` ms |
+| `id` | A unique ID for this message, up to 255 bytes of UTF-8. The backend drops a message whose ID it has seen from this instance in the last 2 minutes |
+| `msgType` | A non-empty type name that your backend handles, up to 255 bytes of UTF-8 |
+| `data` | The payload. The SDK sends the bytes as they are |
+
+The promise resolves when the message is handed to the socket, or accepted by the server
+on long polling. It is not a delivery receipt. It rejects if the client is not connected;
+nothing is queued for later. See
+[send errors](/docs/sdk/errors-and-reconnection/#send-errors).
+
+On long polling the backend reads at most 1 MB per message and cuts off the rest.
+
+### sendWaitAck
+
+Sends a message and waits for the reply that `HandleMessage` returns.
+
+```ts title="Signature"
+sendWaitAck(args: PipewaveSendArgs, timeout?: number): Promise<PipewaveAckResult>
+
+interface PipewaveAckResult {
+  ackOk: boolean
+  data: Uint8Array | null
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `args` | `PipewaveSendArgs` | required | Same as `send` |
+| `timeout` | `number` | `5000` | Milliseconds to wait |
+
+It never rejects. It resolves to `{ ackOk: true, data }` when the reply arrives, and to
+`{ ackOk: false, data: null }` on a timeout or a failed send.
+
+```ts
+import type { PipewaveClient } from '@pipewave/core'
+
+export async function loadProfile(pw: PipewaveClient, userId: string) {
+  const { ackOk, data } = await pw.sendWaitAck({
+    id: crypto.randomUUID(),
+    msgType: 'GET_PROFILE',
+    data: new TextEncoder().encode(userId),
+  }, 3000)
+
+  if (!ackOk || !data) throw new Error('No reply')
+  return JSON.parse(new TextDecoder().decode(data)) as { name: string }
+}
+```
+
+- **The reply must have the same `msgType`.** A handler that answers `ECHO_REQ` with
+  `ECHO_RES` makes `sendWaitAck` time out. The backend links the reply to your `id` by
+  itself, so returning the same type is all the handler has to do.
+- **A backend error looks like a timeout.** The error text goes to `onError` for that type,
+  and `sendWaitAck` still waits the full time.
+- **Retry with a new `id`.** The backend drops the old one as a duplicate.
+
+The next example has neither of the first two limits.
+
+### Wait for a reply of any type
+
+`onData` sees every frame, including its `ReturnToId`. This helper accepts a reply of any
+type and rejects with the backend's error text:
+
+```ts title="request.ts"
+import type { PipewaveClient } from '@pipewave/core'
+
+export function request(
+  pw: PipewaveClient,
+  msgType: string,
+  data: Uint8Array,
+  timeout = 5000,
+): Promise<Uint8Array> {
+  const id = crypto.randomUUID()
+
+  return new Promise((resolve, reject) => {
+    const off = pw.onData(async (msg) => {
+      if (msg.ReturnToId !== id) return
+      finish()
+      if (msg.Error) reject(new Error(msg.Error))
+      else resolve(msg.Data)
+    })
+    const timer = setTimeout(() => {
+      finish()
+      reject(new Error(`${msgType} timed out`))
+    }, timeout)
+    const finish = () => {
+      clearTimeout(timer)
+      off()
+    }
+
+    pw.send({ id, msgType, data }).catch((error: unknown) => {
+      finish()
+      reject(error)
+    })
+  })
+}
+```
 
 ### Subscriptions
 
-All return a function to unsubscribe.
+Every `on*` method returns a function that removes that subscription. You can subscribe
+several times to the same event. Callbacks must return a promise, so write them as `async`.
 
-| Method | Callback receives |
+| Method | Callback receives | Fires when |
+|---|---|---|
+| `onMessage(msgType, cb)` | `(data: Uint8Array, id: string)` | A message of this type arrives |
+| `onError(msgType, cb)` | `(error: string, id: string)` | The backend returns an error for a message of this type |
+| `onData(cb)` | `(msg: WebsocketMessage)` | Any message or error arrives, before the two above |
+| `onSend(cb)` | `(args: PipewaveSendArgs)` | `send()` is called, even if it then rejects |
+| `onStatusChange(cb)` | `(status: string)` | The status changes |
+| `onOpen(cb)` | nothing | The connection opens |
+| `onClose(cb)` | nothing | The connection closes |
+| `onConnectionError(cb)` | `(error: Event)` | The browser reports a socket error, or a long poll gets `409`. Other failed HTTP requests do not fire it |
+| `onReconnect(cb)` | `(attempt: number)` | A WebSocket retry is scheduled, before its delay |
+| `onMaxRetry(cb)` | `(resetRetryCount: () => void)` | The client gives up and suspends |
+| `onTransportChange(cb)` | `(transport: 'ws' \| 'lp')` | The client falls back to long polling |
+
+- The `id` in `onMessage` and `onError` is the ID of the incoming frame, not of your
+  request. To match a reply to a request, compare `ReturnToId` in `onData`.
+- `onStatusChange` fires after your `onOpen`, `onClose` and `onMaxRetry` callbacks finish.
+  If one of them throws, or waits for a long time, the status update is lost or late.
+- In `onMaxRetry`, call `pw.resetRetryCount()` rather than the function you are given. The
+  given one has no status check, so calling it twice opens two connections.
+- `data` is a view into the received buffer. Copy it with `data.slice()` if you keep it for
+  a long time.
+
+```ts title="Signature"
+interface WebsocketMessage {
+  Id: string
+  ReturnToId: string // id of the request this frame answers, or ''
+  MsgType: string
+  Data: Uint8Array
+  Error: string // '' unless the backend returned an error
+}
+```
+
+### Debug methods
+
+`debugForceDisconnect()` closes the connection and turns automatic reconnect off.
+`debugForceConnect()` turns it back on and connects. Both ignore the reference count. They
+exist for the [debug panel](/docs/guides/debug-panel/); do not call them in production.
+
+## WsStatus
+
+A string enum, exported as a value. Each member equals its own name.
+
+| Value | Meaning |
 |---|---|
-| `onMessage(msgType, cb)` | `data: Uint8Array, id: string` — payload for one message type |
-| `onError(msgType, cb)` | `error: string, id: string` — error frames for one message type |
-| `onData(cb)` | `data: WebsocketMessage` — every decoded frame, before type dispatch |
-| `onOpen(cb)` | — |
-| `onClose(cb)` | — |
-| `onConnectionError(cb)` | `error: Event` |
-| `onStatusChange(cb)` | `status: string` |
-| `onReconnect(cb)` | `attempt: number` |
-| `onMaxRetry(cb)` | `resetRetryCount: () => void` — retry budget exhausted |
-| `onTransportChange(cb)` | `transport: 'ws'` or `'lp'` |
-| `onSend(cb)` | `msg: PipewaveSendArgs` — every outbound message |
+| `NOT_READY` | Not connected: before the first connection, between retries, or after `disconnect()` |
+| `READY` | Connected. On long polling, set as soon as polling starts, shortly before the first request succeeds |
+| `SUSPEND` | The client gave up. Call `resetRetryCount()` |
+| `RECONNECTING` | `getStatus()` returns it while a socket is opening. Do not build UI on it: `onStatusChange` does not report the start of an attempt |
+| `ERROR` | Reserved. Not expected in practice |
 
-### Debug
+[Errors and reconnection](/docs/sdk/errors-and-reconnection/) shows how the client moves
+between them.
 
-| Method | Description |
-|---|---|
-| `debugForceDisconnect()` | Simulate an unexpected disconnect |
-| `debugForceConnect()` | Force a connect after a simulated disconnect |
+## Error classes
 
-These bypass the normal reference-counting the transport relies on. They exist for
-exercising reconnect paths in development — do not build production logic on them.
+`send()` rejects with an `Unexpected` error in most cases. All classes extend `AppError`,
+which extends `Error`.
 
-## Building a framework adapter
+| Class | Extra fields | Used by the SDK |
+|---|---|---|
+| `AppError` | `typeName: string`, `msg: string` | Base class, abstract |
+| `Unexpected` | `origin?: unknown` | Yes, by `send()` |
+| `BeNetworkError` | `statusCode: number` | No, exported for your own code |
+| `BeAppError` | `code: string` | No, exported for your own code |
+| `IndexDbNotFound` | `origin?: unknown` | No, exported for your own code |
 
-`createPipewaveRuntime` is the lower-level entry point. It returns the transport, the
-resolved config, and the event-handler utility, letting you map them onto your
-framework's reactivity primitives:
+`msg` is the plain text. `message` has the type in front, as in
+`Unexpected: WebSocket is not open`. Creating an `Unexpected` also writes to
+`console.error`, so every `send()` while offline logs a line.
+
+```ts title="Signature"
+function toAppError(e: unknown): AppError
+```
+
+`toAppError` returns an `AppError` unchanged and wraps anything else in `Unexpected`.
+
+## Codecs
+
+`MessageCodec<T>` pairs an encoder with a decoder, so each payload shape is defined in one
+place:
+
+```ts title="codecs.ts"
+import type { MessageCodec } from '@pipewave/core'
+
+interface ChatMessage {
+  from: string
+  text: string
+}
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+const chatMessage: MessageCodec<ChatMessage> = {
+  encode: (message) => encoder.encode(JSON.stringify(message)),
+  decode: (bytes) => JSON.parse(decoder.decode(bytes)) as ChatMessage,
+}
+
+export const codecs = { CHAT_MESSAGE: chatMessage }
+```
+
+Then send `codecs.CHAT_MESSAGE.encode(message)` and decode with
+`codecs.CHAT_MESSAGE.decode(data)`.
+
+`createPipewaveSchema(schema)` is also exported. It returns its argument unchanged and is
+not connected to `send` or `onMessage`. Its type accepts only `MessageCodec<unknown>`, so
+typed codecs like the one above do not compile with it under `strict`. Use a plain object.
+
+## Runtime for adapters
+
+`createPipewaveRuntime` returns the parts that `createPipewave` is made of. The React and
+Vue packages are built on it.
+
+```ts title="Signature"
+function createPipewaveRuntime(
+  config: PipewaveConfigInput,
+  eventHandler?: WebsocketEventHandler,
+): PipewaveRuntime
+
+interface PipewaveRuntime {
+  api: WebsocketApi
+  config: PipewaveModuleConfig
+  handler: WsEventHandlerUtils
+}
+```
+
+`eventHandler` registers lifecycle callbacks before the client starts, so it also sees a
+transport change that happens during creation. Its fields are listed under
+[event handler](/docs/sdk/react/#event-handler).
 
 ```ts
 import { createPipewaveRuntime } from '@pipewave/core'
 
-const { api, config, handler } = createPipewaveRuntime(configInput, eventHandler)
+const { api, handler } = createPipewaveRuntime(
+  {
+    backendEndpoint: 'api.example.com/pipewave',
+    getAccessToken: async () => localStorage.getItem('token') ?? '',
+  },
+  { onTransportChange: async (transport) => console.log(transport) },
+)
+
+export function mountRoom(render: (text: string) => void) {
+  const off = handler.onMsgType('ROOM_MESSAGE', async (data, _id, returnToId) => {
+    if (!returnToId) render(new TextDecoder().decode(data))
+  })
+  api.connect()
+
+  return () => {
+    off()
+    api.disconnect()
+  }
+}
 ```
 
-| Field | Type | Purpose |
-|---|---|---|
-| `api` | `WebsocketApi` | The transport — connect, send, transport state |
-| `config` | `PipewaveModuleConfig` | The resolved config, always the class form |
-| `handler` | `WsEventHandlerUtils` | Subscription plumbing (`onMsgType` and friends) |
+| `api` (`WebsocketApi`) | Same as on the client |
+|---|---|
+| `connect`, `disconnect`, `reconnect`, `resetRetryCount`, `send`, `getStatus` | Same name |
+| `getActiveTransport()` | `getTransport()` |
+| `pushUseCount()`, `popUseCount()` | None. They change the reference count without connecting or closing |
+| `debugForceDisconnect()`, `debugForceConnect()` | Same name |
 
-This is exactly what `createPipewave` is built on, and what the React and Vue adapters
-use.
+| `handler` (`WsEventHandlerUtils`) | Same as on the client |
+|---|---|
+| `onMsgType(msgType, cb)` | `onMessage`. The callback gets a third argument, `returnToId` |
+| `onErrorType(msgType, cb)` | `onError` |
+| `setOnData`, `setOnSend`, `setOnStatusChange`, `setOnOpen`, `setOnClose`, `setOnReconnect`, `setOnMaxRetry`, `setOnTransportChange` | The matching `on*` method |
+| `setOnError(cb)` | `onConnectionError` |
+
+## All exports
+
+- **Functions:** `createPipewave`, `createPipewaveClient`, `createPipewaveRuntime`,
+  `createPipewaveSchema`, `toPipewaveModuleConfig`, `toAppError`
+- **Values and classes:** `DEFAULT_RETRY_CONFIG`, `WsStatus`, `PipewaveModuleConfig`,
+  `WebsocketApi`, `WsEventHandlerUtils`, `AppError`, `Unexpected`, `BeNetworkError`,
+  `BeAppError`, `IndexDbNotFound`
+- **Types:** `PipewaveClient`, `PipewaveConfigInput`, `PipewaveModuleConfigProps`,
+  `RetryConfig`, `PipewaveSendArgs`, `PipewaveAckResult`, `PipewaveRuntime`,
+  `WebsocketMessage`, `WebsocketEventHandler`, `MessageCodec`, `PipewaveSchema`, and the
+  constructor types of `WebsocketApi`: `RestConfig`, `WebsocketConfig`,
+  `WebSocketServiceParams`
 
 ## Related
 
-- [Vanilla adapter](/docs/sdk/vanilla/)
-- [React SDK](/docs/sdk/react/)
-- [Vue SDK](/docs/sdk/vue/)
-- [Wire protocol reference](/docs/reference/wire-protocol/)
+- [Errors and reconnection](/docs/sdk/errors-and-reconnection/)
+- [Wire protocol](/docs/reference/wire-protocol/)
+- [Acknowledgements](/docs/guides/acknowledgements/)

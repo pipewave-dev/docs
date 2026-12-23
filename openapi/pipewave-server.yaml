@@ -1,0 +1,1176 @@
+# Hand-written from the handlers in the go-pkg repository:
+#   server/restapi/{mux,handlers,devices,respond}.go           admin API and device endpoints
+#   core/service/websocket/mediator/delivery/*.go              token exchange and transports
+#   cmd/pipewave-server/main.go                                which listener serves what
+#
+# Rendering rules (see src/lib/openapi/spec.ts):
+#   - operationId becomes the page slug under /docs/server/api/.
+#   - summary becomes the page title.
+#   - The first paragraph of an operation's description becomes the page
+#     description used by search, the sitemap and llms.txt. Keep it plain text.
+openapi: 3.1.0
+info:
+  title: pipewave-server HTTP API
+  version: '%GO_VERSION%'
+  description: >-
+    HTTP endpoints of the standalone Pipewave server. The admin listener serves your backend, the
+    client listener serves browsers and mobile apps.
+
+servers:
+  - url: http://localhost:8081
+    description: Admin listener
+
+tags:
+  - name: Messages
+    description: Send messages from your backend to connected users.
+  - name: Sessions
+    description: List and close connections.
+  - name: Presence
+    description: Check whether users are connected.
+  - name: Operations
+    description: Health, monitoring, cleanup and the webhook public key.
+  - name: Devices
+    description: Register push tokens from the client app.
+  - name: Transport
+    description: Token exchange, WebSocket and long polling, used by the client SDKs.
+
+security:
+  - adminApiKey: []
+
+paths:
+  /api/v1/messages/user:
+    post:
+      operationId: send-to-user
+      tags: [Messages]
+      summary: Send to a user
+      description: |-
+        Send one message to every session of a user, on every server instance. Can wait for a client acknowledgement or fall back to a push notification.
+
+        `{"sent": true}` means Pipewave accepted the message and routed it. It is not proof of delivery: the response is the same when the user has no session at all.
+
+        - Connected sessions receive the message immediately.
+        - Sessions that dropped and are still inside the reconnect window have it buffered and replayed.
+        - If the user has no session, the message is dropped. With `push`, a notification is sent to their registered devices instead.
+
+        With `ack_timeout_ms` greater than `0` the request blocks until the first session acknowledges or the timeout passes, and the response carries `acked` instead of `sent`. `acked: false` means no acknowledgement arrived in time, or the user has no session.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SendToUserRequest' }
+            example:
+              user_id: user-42
+              msg_type: ORDER_UPDATED
+              payload: eyJvcmRlcklkIjoiQS0xMDAxIn0=
+      responses:
+        '200':
+          description: The message was routed, or the wait for an acknowledgement ended.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SentResult'
+                  - $ref: '#/components/schemas/AckResult'
+              examples:
+                sent:
+                  summary: Without ack_timeout_ms
+                  value: { sent: true }
+                acked:
+                  summary: With ack_timeout_ms, acknowledged in time
+                  value: { acked: true }
+                notAcked:
+                  summary: With ack_timeout_ms, no acknowledgement
+                  value: { acked: false }
+        '400':
+          description: The body is not valid JSON, contains an unknown field, misses `user_id` or `msg_type`, or combines `push` with `ack_timeout_ms`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                missing:
+                  summary: Missing field
+                  value: { error: { code: ErrInvalidInput, message: user_id and msg_type are required } }
+                pushWithAck:
+                  summary: push combined with ack_timeout_ms
+                  value: { error: { code: ErrInvalidInput, message: push is not supported with ack_timeout_ms } }
+                unknownField:
+                  summary: Unknown field
+                  value: { error: { code: ErrInvalidInput, message: 'invalid JSON body: json: unknown field "userId"' } }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /api/v1/messages/session:
+    post:
+      operationId: send-to-session
+      tags: [Messages]
+      summary: Send to a session
+      description: |-
+        Send one message to a single session of a user, identified by its instance ID. Can wait for that session to acknowledge.
+
+        Get instance IDs from [List a user's sessions](/docs/server/api/list-user-sessions/), or from the `auth.instance_id` field of a callback.
+
+        `{"sent": true}` means the message was accepted, not delivered. A session inside its reconnect window has the message buffered and replayed. If the session does not exist, the message is dropped and the response is still `200`.
+
+        With `ack_timeout_ms` greater than `0` the request blocks until the session acknowledges or the timeout passes, and the response carries `acked` instead of `sent`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SendToSessionRequest' }
+            example:
+              user_id: user-42
+              instance_id: V1StGXR8_Z5jdHi6B-myT
+              msg_type: ORDER_UPDATED
+              payload: eyJvcmRlcklkIjoiQS0xMDAxIn0=
+              ack_timeout_ms: 3000
+      responses:
+        '200':
+          description: The message was routed, or the wait for an acknowledgement ended.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AckResult'
+                  - $ref: '#/components/schemas/SentResult'
+              examples:
+                acked:
+                  summary: With ack_timeout_ms, acknowledged in time
+                  value: { acked: true }
+                notAcked:
+                  summary: With ack_timeout_ms, no acknowledgement
+                  value: { acked: false }
+                sent:
+                  summary: Without ack_timeout_ms
+                  value: { sent: true }
+        '400':
+          description: The body is not valid JSON, contains an unknown field, or misses `user_id`, `instance_id` or `msg_type`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: ErrInvalidInput, message: 'user_id, instance_id and msg_type are required' } }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /api/v1/messages/users:
+    post:
+      operationId: send-to-users
+      tags: [Messages]
+      summary: Send to many users
+      description: |-
+        Send the same message to every connected session of several users in one request.
+
+        Only sessions that are connected when the message arrives receive it. Unlike [Send to a user](/docs/server/api/send-to-user/), it does not buffer for sessions that already dropped and are reconnecting. Users without a session are skipped, and the response does not list them.
+
+        This endpoint does not accept `ack_timeout_ms` or `push`. Sending either returns `400`, because unknown fields are rejected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SendToUsersRequest' }
+            example:
+              user_ids: [user-42, user-77]
+              msg_type: TEAM_NOTICE
+              payload: eyJ0ZXh0IjoiU3RhbmQtdXAgaW4gNSBtaW51dGVzIn0=
+      responses:
+        '200': { $ref: '#/components/responses/Sent' }
+        '400':
+          description: The body is not valid JSON, contains an unknown field, or misses `user_ids` or `msg_type`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: ErrInvalidInput, message: user_ids and msg_type are required } }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /api/v1/messages/broadcast:
+    post:
+      operationId: broadcast
+      tags: [Messages]
+      summary: Broadcast
+      description: |-
+        Send one message to all connections, to all authenticated users, or to anonymous visitors, across every server instance.
+
+        The message goes to connections that are open when it arrives. Sessions that already dropped do not get it replayed.
+
+        `instance_ids` narrows a broadcast to specific anonymous connections. It is only read when `target` is `anonymous`; with the other targets it is ignored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BroadcastRequest' }
+            example:
+              target: all
+              msg_type: MAINTENANCE_NOTICE
+              payload: eyJzdGFydHNBdCI6IjIyOjAwIn0=
+      responses:
+        '200': { $ref: '#/components/responses/Sent' }
+        '400':
+          description: The body is not valid JSON, contains an unknown field, misses `msg_type`, or has an unsupported `target`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: ErrInvalidInput, message: 'target must be one of "all", "authenticated", "anonymous"' } }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500':
+          description: The message could not be published to the internal pubsub.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: ErrUnexpectedPubsub, message: Can not send request to pubsub } }
+
+  /api/v1/sessions/{user_id}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      operationId: list-user-sessions
+      tags: [Sessions]
+      summary: List a user's sessions
+      description: |-
+        List the sessions of a user with their transport, status and the server instance that holds them.
+
+        Sessions with no heartbeat inside `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` (60 seconds by default) are left out. An unknown user returns an empty list, not `404`.
+
+        Sessions that dropped recently still appear, with status `temp_disconnected`.
+      responses:
+        '200':
+          description: The user's sessions, possibly empty.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items: { $ref: '#/components/schemas/Session' }
+              example:
+                sessions:
+                  - instance_id: V1StGXR8_Z5jdHi6B-myT
+                    holder_id: pipewave-1
+                    connection_type: gobwas
+                    status: connected
+                    connected_at: '2026-01-15T09:30:00Z'
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+    delete:
+      operationId: disconnect-user
+      tags: [Sessions]
+      summary: Disconnect a user
+      description: |-
+        Close every open connection of a user, on every server instance.
+
+        This closes connections, it does not block the user. Client SDKs reconnect on their own. To keep the user out, first reject their token in the `inspect_token` callback. Rejecting them in `on_new_connection` is not enough: a rejected long polling client can get in on its next poll.
+
+        The response is `200` even when the user has no open connection.
+      responses:
+        '200': { $ref: '#/components/responses/Disconnected' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /api/v1/sessions/{user_id}/{instance_id}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+      - $ref: '#/components/parameters/InstanceId'
+    delete:
+      operationId: disconnect-session
+      tags: [Sessions]
+      summary: Disconnect a session
+      description: |-
+        Close one connection of a user and leave their other sessions open.
+
+        This closes the connection, it does not block the client. Client SDKs reconnect on their own.
+
+        The response is `200` even when the session does not exist.
+      responses:
+        '200': { $ref: '#/components/responses/Disconnected' }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /api/v1/presence/{user_id}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      operationId: check-presence
+      tags: [Presence]
+      summary: Check a user's presence
+      description: |-
+        Check whether a user has at least one session on any server instance.
+
+        A user is online while one of their sessions has sent a heartbeat inside `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` (60 seconds by default). After a connection drops, the user can stay online for up to that long. An unknown user is offline, not `404`.
+      responses:
+        '200':
+          description: Whether the user is online.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [online]
+                properties:
+                  online:
+                    type: boolean
+                    description: Whether the user has at least one active session.
+              example: { online: true }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /api/v1/presence/batch:
+    post:
+      operationId: check-presence-batch
+      tags: [Presence]
+      summary: Check many users' presence
+      description: |-
+        Check whether several users are online in one request.
+
+        The result has one entry per requested user. Offline and unknown users are `false`. The same heartbeat rule applies as in [Check a user's presence](/docs/server/api/check-presence/).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_ids]
+              properties:
+                user_ids:
+                  type: array
+                  minItems: 1
+                  items: { type: string }
+                  description: Users to check.
+            example: { user_ids: [user-42, user-77] }
+      responses:
+        '200':
+          description: Online state by user ID.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: object
+                    description: Maps each requested user ID to its online state.
+                    additionalProperties: { type: boolean }
+              example: { results: { user-42: true, user-77: false } }
+        '400':
+          description: The body is not valid JSON, contains an unknown field, or has no `user_ids`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: ErrInvalidInput, message: user_ids is required } }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /healthz:
+    get:
+      operationId: get-health
+      tags: [Operations]
+      summary: Health check
+      description: |-
+        Report whether this server instance is healthy. Needs no API key, so load balancers and orchestrators can call it.
+
+        The result covers more than the process itself. It is `503` when any of these is true:
+
+        - the server is shutting down;
+        - the worker pool queue passed `WORKER_POOL.UPPER_THRESHOLD` and has not drained below `WORKER_POOL.LOWER_THRESHOLD` yet;
+        - your backend was marked unhealthy, by failed callback pings (`CALLBACKS.PING`) or by a circuit breaker that stayed open (`CALLBACKS.BREAKER_OPEN_SHUTDOWN`);
+        - async callbacks use the `pubsub` transport and the broker connection is down.
+      security: []
+      responses:
+        '200':
+          description: The instance is healthy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+              example: { healthy: true }
+        '503':
+          description: The instance, your backend or the callback broker is unhealthy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+              example: { healthy: false }
+
+  /api/v1/monitoring/connections:
+    get:
+      operationId: get-connection-stats
+      tags: [Operations]
+      summary: Get connection counts
+      description: |-
+        Count the connections held by this server instance and the total across all instances.
+
+        `inside` covers only the instance that answers the request. Behind a load balancer, repeated calls can report different instances. `total` is counted in the shared database.
+      responses:
+        '200':
+          description: Connection counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [inside, total]
+                properties:
+                  inside:
+                    type: object
+                    description: Connections held by the instance that answered.
+                    required: [anonymous_connections, user_connections, total_users]
+                    properties:
+                      anonymous_connections:
+                        type: integer
+                        description: Connections without a user ID.
+                      user_connections:
+                        type: integer
+                        description: Connections of authenticated users.
+                      total_users:
+                        type: integer
+                        description: Distinct user IDs. All anonymous connections together count as one.
+                  total:
+                    type: integer
+                    description: Sessions across all instances with a recent heartbeat.
+              example:
+                inside: { anonymous_connections: 12, user_connections: 340, total_users: 298 }
+                total: 1045
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /api/v1/monitoring/worker-pool:
+    get:
+      operationId: get-worker-pool-stats
+      tags: [Operations]
+      summary: Get worker pool stats
+      description: |-
+        Read the queue length, capacity and dropped task count of the worker pool in this server instance.
+
+        `length` close to `capacity`, or a growing `dropped`, means the instance cannot keep up. Raise `WORKER_POOL.BUFFER` or add instances.
+      responses:
+        '200':
+          description: Worker pool state of the instance that answered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [length, capacity, dropped]
+                properties:
+                  length:
+                    type: integer
+                    description: Tasks waiting in the queue.
+                  capacity:
+                    type: integer
+                    description: Queue size, set by `WORKER_POOL.BUFFER`.
+                  dropped:
+                    type: integer
+                    format: int64
+                    description: Tasks dropped because the queue was full.
+              example: { length: 3, capacity: 4096, dropped: 0 }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+
+  /api/v1/maintenance/cleanup:
+    post:
+      operationId: run-cleanup
+      tags: [Operations]
+      summary: Run cleanup
+      description: |-
+        Delete expired connection records, expired buffered messages and stale push devices. Pipewave does not schedule this, so call it periodically.
+
+        Devices are removed when they have not been seen for `PUSH.STALE_AFTER`, 30 days by default, even when push is disabled. The three deletions run independently: if one fails, the others still run, and the response is `500`.
+
+        The request takes no body.
+      responses:
+        '200':
+          description: Cleanup finished.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean, const: true, description: Always `true`. }
+              example: { ok: true }
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '500':
+          description: At least one of the deletions failed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: ErrUnexpectedBussiness, message: Unexpected error. } }
+
+  /api/v1/webhook/public-key:
+    get:
+      operationId: get-webhook-public-key
+      tags: [Operations]
+      summary: Get the webhook public key
+      description: |-
+        Read the Ed25519 public key that verifies the signature on callbacks sent to your backend.
+
+        Fetch it once at startup and again after you rotate the signing key. See [Webhooks](/docs/server/webhook/) for how to verify a signature.
+      responses:
+        '200':
+          description: The active public key.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alg, public_key_in_base64]
+                properties:
+                  alg:
+                    type: string
+                    const: Ed25519
+                    description: Signature algorithm.
+                  public_key_in_base64:
+                    type: string
+                    contentEncoding: base64
+                    description: Raw 32-byte public key, standard base64.
+              example:
+                alg: Ed25519
+                public_key_in_base64: 11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
+        '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '404':
+          description: Callbacks are not signed, because `CALLBACKS.SIGNATURE.MODE` is `disabled`. Unlike every other error of this API, `error` is a plain string.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string, description: Error message. }
+              example: { error: webhook signature is disabled }
+
+  /api/v1/devices:
+    servers:
+      - url: http://localhost:8080
+        description: Client listener
+    post:
+      operationId: register-device
+      tags: [Devices]
+      summary: Register a device
+      description: |-
+        Register a Firebase Cloud Messaging token for the signed-in user, so they can receive push notifications while offline.
+
+        Call this from the client app with the user's own token, never with the admin API key. The user is taken from that token. A `user_id` in the body is rejected as an unknown field.
+
+        Registering a token again refreshes it. If the token belonged to another user, it moves to the current one, which is what a shared browser needs after a new login.
+
+        Requests are limited per client IP by `RATE_LIMITER.DEVICE_IP_RATE` (2 per second) and `RATE_LIMITER.DEVICE_IP_BURST` (10). The device endpoints share one limit.
+      security:
+        - userToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [fcm_token, platform]
+              properties:
+                fcm_token:
+                  type: string
+                  description: Registration token returned by the Firebase SDK.
+                platform:
+                  type: string
+                  enum: [web, ios, android]
+                  description: Platform the token was issued for.
+            example: { fcm_token: 'eFz8pX1qT0a:APA91bGexample', platform: web }
+      responses:
+        '200':
+          description: The device is registered to the user.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [registered]
+                properties:
+                  registered: { type: boolean, const: true, description: Always `true`. }
+              example: { registered: true }
+        '400':
+          description: The body is not valid JSON, contains an unknown field, has no `fcm_token`, or has an unsupported `platform`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: ErrInvalidInput, message: 'platform must be one of: web, ios, android' } }
+        '401': { $ref: '#/components/responses/DeviceUnauthorized' }
+        '429': { $ref: '#/components/responses/DeviceRateLimited' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /api/v1/devices/{token}:
+    servers:
+      - url: http://localhost:8080
+        description: Client listener
+    delete:
+      operationId: unregister-device
+      tags: [Devices]
+      summary: Unregister a device
+      description: |-
+        Remove a Firebase Cloud Messaging token from the signed-in user. Call it when the user logs out or turns notifications off.
+
+        Only the owner can remove a token. The response is also `200` when the token is unknown or belongs to someone else, and nothing is removed in that case.
+
+        Requests are limited per client IP, together with [Register a device](/docs/server/api/register-device/).
+      security:
+        - userToken: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: The registered FCM token, URL-encoded.
+          schema: { type: string }
+          example: eFz8pX1qT0a%3AAPA91bGexample
+      responses:
+        '200':
+          description: The token is no longer registered to the user.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [unregistered]
+                properties:
+                  unregistered: { type: boolean, const: true, description: Always `true`. }
+              example: { unregistered: true }
+        '401': { $ref: '#/components/responses/DeviceUnauthorized' }
+        '429': { $ref: '#/components/responses/DeviceRateLimited' }
+        '500': { $ref: '#/components/responses/StorageError' }
+
+  /issue-tmp-token:
+    servers:
+      - url: http://localhost:8080
+        description: Client listener
+    post:
+      operationId: issue-tmp-token
+      tags: [Transport]
+      summary: Issue a connection token
+      description: |-
+        Exchange the user's own token for a connection token that opens one WebSocket. The client SDKs call this before every connection.
+
+        The connection token is valid for 10 seconds and works once. The user's token is checked by the `inspect_token` callback, or locally when `SERVER.AUTH.MODE` is `jwt`.
+
+        For anonymous visitors, the response also has an `instanceId` signed by the server. Send it as `X-Pipewave-ID` on every later request, including this one. It is valid for 6 hours.
+
+        The response sets the cookie `__pw_uid` to the user ID for 5 minutes. Do not use it for [sticky sessions](/docs/guides/sticky-sessions/): it expires while the client is connected, and it is empty for anonymous visitors. Route on the `X-Pipewave-ID` header instead.
+
+        Requests are limited per client IP by `RATE_LIMITER.ISSUE_TOKEN_IP_RATE` (5 per second) and `RATE_LIMITER.ISSUE_TOKEN_IP_BURST` (20). The request takes no body.
+      security:
+        - userToken: []
+      parameters:
+        - name: X-Pipewave-ID
+          in: header
+          required: false
+          description: >-
+            Instance ID of this client, chosen by the client. Required for signed-in users. Anonymous
+            clients send the `instanceId` they received earlier, or leave it out to get a new one.
+          schema: { type: string }
+          example: V1StGXR8_Z5jdHi6B-myT
+      responses:
+        '200':
+          description: The connection token.
+          headers:
+            Set-Cookie:
+              description: '`__pw_uid`, HttpOnly, SameSite=Lax, Max-Age 300. `Secure` when `X-Forwarded-Proto` is `https`.'
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connToken]
+                properties:
+                  connToken:
+                    type: string
+                    description: Single-use token for `/gw`, valid for 10 seconds.
+                  instanceId:
+                    type: string
+                    description: Signed instance ID. Only present for anonymous visitors.
+              examples:
+                user:
+                  summary: Signed-in user
+                  value: { connToken: 3x9KfQp0sVbYt7LmWc2Rd }
+                anonymous:
+                  summary: Anonymous visitor
+                  value:
+                    connToken: 3x9KfQp0sVbYt7LmWc2Rd
+                    instanceId: 'Uakgb_J5m9g-0JDMbcJqL:1768469400.example-signature'
+        '400': { $ref: '#/components/responses/MissingInstanceId' }
+        '401': { $ref: '#/components/responses/TransportUnauthorized' }
+        '429':
+          description: Too many requests from this IP address.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: Too many requests
+        '500':
+          description: The connection token could not be stored.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: Unexpected error.
+
+  /gw:
+    servers:
+      - url: ws://localhost:8080
+        description: Client listener
+    get:
+      operationId: open-websocket
+      tags: [Transport]
+      summary: Open a WebSocket
+      description: |-
+        Upgrade to a WebSocket connection with a token from the token exchange endpoint. Both sides then send binary wire protocol frames.
+
+        Get the token from [Issue a connection token](/docs/server/api/issue-tmp-token/). It is consumed by the first request that uses it, even if the upgrade then fails.
+
+        Frames are described in [Wire protocol](/docs/reference/wire-protocol/). Text frames are not supported.
+
+        Some rejections happen after the upgrade, so the client sees the connection open and then close instead of an HTTP error. This is the case when the `on_new_connection` callback rejects the client, or when `ACTIVE_CONNECTION.MAX_CONNECTIONS` is reached.
+      security:
+        - connToken: []
+      x-codeSamples:
+        - lang: javascript
+          label: JavaScript
+          source: |-
+            const socket = new WebSocket(`ws://localhost:8080/gw?tk=${connToken}`);
+            socket.binaryType = 'arraybuffer';
+
+            socket.addEventListener('message', (event) => {
+              const frame = new Uint8Array(event.data); // one wire protocol frame
+            });
+      responses:
+        '101':
+          description: The connection is upgraded to a WebSocket.
+        '400':
+          description: The request is not a valid WebSocket handshake, for example because the `Upgrade` header is missing.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: 'handshake error: bad "Upgrade" header'
+        '401':
+          description: The `tk` parameter is missing, or the token is unknown, expired or already used.
+          content:
+            text/plain:
+              schema: { type: string }
+              examples:
+                missing:
+                  summary: No token
+                  value: Missing connection token
+                invalid:
+                  summary: Unknown, expired or used token
+                  value: Record not found.
+        '405':
+          description: The method is not `GET`.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: 'handshake error: bad HTTP request method'
+        '426':
+          description: The client asked for a WebSocket version other than 13.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: 'handshake error: bad "Sec-WebSocket-Version" header'
+        '505':
+          description: The request uses an HTTP version older than 1.1.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: 'handshake error: bad HTTP protocol version'
+
+  /lp:
+    servers:
+      - url: http://localhost:8080
+        description: Client listener
+    post:
+      operationId: long-poll
+      tags: [Transport]
+      summary: Receive by long polling
+      description: |-
+        Wait for messages over plain HTTP when a WebSocket cannot be used. The request returns as soon as messages arrive, or after 30 seconds.
+
+        The first request opens the session. Send the next request right after each response: the session closes when no request arrives within 5 seconds.
+
+        The user's token is checked on every request. The request takes no body.
+      security:
+        - userToken: []
+      parameters:
+        - $ref: '#/components/parameters/PipewaveIdHeader'
+      x-codeSamples:
+        - lang: bash
+          label: cURL
+          source: |-
+            curl -X POST "http://localhost:8080/lp" \
+              -H "Authorization: Bearer $USER_TOKEN" \
+              -H "X-Pipewave-ID: V1StGXR8_Z5jdHi6B-myT" \
+              --output messages.msgpack
+        - lang: javascript
+          label: JavaScript
+          source: |-
+            import { decode } from '@msgpack/msgpack';
+
+            const response = await fetch('http://localhost:8080/lp', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${userToken}`,
+                'X-Pipewave-ID': instanceId,
+              },
+            });
+
+            if (response.status === 200) {
+              // An array of wire protocol frames, each one a Uint8Array.
+              const frames = decode(await response.arrayBuffer());
+            }
+      responses:
+        '200':
+          description: One or more messages, as a MessagePack array of binary values. Each value is one wire protocol frame. A response holds at most 64 messages.
+          content:
+            application/x-msgpack:
+              schema:
+                type: array
+                maxItems: 64
+                items:
+                  type: string
+                  format: binary
+                  description: One wire protocol frame.
+        '204':
+          description: No message arrived within 30 seconds. Poll again.
+        '400':
+          description: The `X-Pipewave-ID` header is missing. For anonymous visitors, it is missing, expired or not signed by the server.
+          content:
+            text/plain:
+              schema: { type: string }
+              examples:
+                user:
+                  summary: Signed-in user
+                  value: Missing X-Pipewave-ID header
+                anonymous:
+                  summary: Anonymous visitor
+                  value: Missing or invalid anonymous instance id; call /issue-tmp-token first
+        '401': { $ref: '#/components/responses/TransportUnauthorized' }
+        '409':
+          description: This session already has an open WebSocket on the same server instance.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: active WebSocket connection exists for this session
+        '410':
+          description: The server closed the session while the request was waiting. The next request opens a new one.
+        '500':
+          description: The session could not be opened, for example because the `on_new_connection` callback rejected it. The body is the reason. The next poll can still be accepted, so enforce bans in `inspect_token`.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: connection rejected
+
+  /lp-send:
+    servers:
+      - url: http://localhost:8080
+        description: Client listener
+    post:
+      operationId: long-poll-send
+      tags: [Transport]
+      summary: Send by long polling
+      description: |-
+        Send one wire protocol frame from a client that uses long polling. A reply, if any, arrives on the polling request.
+
+        A session must already be open through [Receive by long polling](/docs/server/api/long-poll/), on the same server instance. With several instances, configure [sticky sessions](/docs/guides/sticky-sessions/).
+
+        `202` means the server read the frame. Problems with its content, such as an unknown format or an exceeded rate limit, are reported as an error frame on the polling request. Bytes after the first 1 MiB of the body are cut off.
+      security:
+        - userToken: []
+      parameters:
+        - $ref: '#/components/parameters/PipewaveIdHeader'
+      requestBody:
+        required: true
+        description: One frame as described in [Wire protocol](/docs/reference/wire-protocol/). The `Content-Type` header is not checked.
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      x-codeSamples:
+        - lang: bash
+          label: cURL
+          source: |-
+            # A frame with message type "hi" and an empty body
+            printf '\x01\x02hi' | curl -X POST "http://localhost:8080/lp-send" \
+              -H "Authorization: Bearer $USER_TOKEN" \
+              -H "X-Pipewave-ID: V1StGXR8_Z5jdHi6B-myT" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @-
+        - lang: javascript
+          label: JavaScript
+          source: |-
+            // A frame with message type "hi" and an empty body
+            const frame = new Uint8Array([0x01, 0x02, 0x68, 0x69]);
+
+            const response = await fetch('http://localhost:8080/lp-send', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${userToken}`,
+                'X-Pipewave-ID': instanceId,
+                'Content-Type': 'application/octet-stream',
+              },
+              body: frame,
+            });
+
+            if (response.status !== 202) throw new Error(await response.text());
+      responses:
+        '202':
+          description: The frame was read.
+        '400':
+          description: The `X-Pipewave-ID` header is missing or invalid, the body is empty or unreadable, or the session is not a long polling session.
+          content:
+            text/plain:
+              schema: { type: string }
+              examples:
+                header:
+                  summary: Missing header
+                  value: Missing X-Pipewave-ID header
+                empty:
+                  summary: Empty body
+                  value: empty body
+                transport:
+                  summary: The session uses a WebSocket
+                  value: session is not a long polling connection
+        '401': { $ref: '#/components/responses/TransportUnauthorized' }
+        '404':
+          description: This server instance has no open polling session for the client.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: no active polling session
+        '410':
+          description: The polling session was just closed.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: polling session has been closed
+
+components:
+  securitySchemes:
+    adminApiKey:
+      type: http
+      scheme: bearer
+      description: One of the keys in `SERVER.API_KEYS`. For your backend only, never for browsers or apps.
+    userToken:
+      type: http
+      scheme: bearer
+      description: The signed-in user's own token. In `webhook` auth mode the whole header value is passed to your `inspect_token` callback unchanged.
+    connToken:
+      type: apiKey
+      in: query
+      name: tk
+      description: The `connToken` returned by `POST /issue-tmp-token`. Valid for 10 seconds, for one connection.
+
+  parameters:
+    UserId:
+      name: user_id
+      in: path
+      required: true
+      description: User ID, URL-encoded.
+      schema: { type: string }
+      example: user-42
+    InstanceId:
+      name: instance_id
+      in: path
+      required: true
+      description: Instance ID of the session.
+      schema: { type: string }
+      example: V1StGXR8_Z5jdHi6B-myT
+    PipewaveIdHeader:
+      name: X-Pipewave-ID
+      in: header
+      required: true
+      description: Instance ID of this client. Anonymous clients send the `instanceId` returned by `POST /issue-tmp-token`.
+      schema: { type: string }
+      example: V1StGXR8_Z5jdHi6B-myT
+
+  responses:
+    Sent:
+      description: The message was accepted. This does not confirm delivery.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SentResult' }
+          example: { sent: true }
+    Disconnected:
+      description: The close request was sent to the instances that hold the connections.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [disconnected]
+            properties:
+              disconnected: { type: boolean, const: true, description: Always `true`. }
+          example: { disconnected: true }
+    AdminUnauthorized:
+      description: The `Authorization` header is missing, does not start with `Bearer `, or holds an unknown API key.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: LogicErrMissingAuthHeader, message: missing or invalid API key } }
+    StorageError:
+      description: The database request failed. The code depends on `SERVER.REPOSITORY`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          examples:
+            postgres:
+              summary: PostgreSQL
+              value: { error: { code: ErrUnexpectedDatabase, message: Unexpected error. } }
+            dynamodb:
+              summary: DynamoDB
+              value: { error: { code: ErrUnexpectedDynamoDB, message: Unexpected error. } }
+    DeviceUnauthorized:
+      description: The user token is missing or was rejected, or it belongs to an anonymous visitor. Devices can only be registered for signed-in users.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: LogicErrMissingAuthHeader, message: missing or invalid API key } }
+    DeviceRateLimited:
+      description: Too many requests from this IP address. Checked before the user token.
+      headers:
+        Retry-After:
+          description: Always `1` (second).
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: RateLimitExceeded, message: too many requests } }
+    MissingInstanceId:
+      description: A signed-in user did not send `X-Pipewave-ID`.
+      content:
+        text/plain:
+          schema: { type: string }
+          example: Missing X-Pipewave-ID header
+    TransportUnauthorized:
+      description: The `Authorization` header is missing, or the user token was rejected. When your callback answers `4xx` with `{"error":"<reason>"}`, the body is that reason.
+      content:
+        text/plain:
+          schema: { type: string }
+          examples:
+            missing:
+              summary: No header
+              value: Missing Authorization header
+            rejected:
+              summary: Rejected token
+              value: authentication failed
+
+  schemas:
+    Payload:
+      type: string
+      contentEncoding: base64
+      description: Message body, standard base64. Pipewave does not look inside. Always send the field; use an empty string for an empty message.
+    SendToUserRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, msg_type, payload]
+      properties:
+        user_id:
+          type: string
+          description: User who receives the message.
+        msg_type:
+          type: string
+          description: Message type your client code listens for.
+        payload: { $ref: '#/components/schemas/Payload' }
+        ack_timeout_ms:
+          type: integer
+          description: How long to wait for an acknowledgement, in milliseconds. `0` or less does not wait.
+        push:
+          type: object
+          additionalProperties: false
+          description: Push notification to send when the user has no active session. Needs `PUSH.ENABLED` and a registered device, otherwise it is skipped. Push failures are logged and do not change the response. Cannot be combined with `ack_timeout_ms`.
+          properties:
+            title: { type: string, description: Notification title. }
+            body: { type: string, description: Notification text. }
+            data:
+              type: object
+              description: Extra key-value pairs for the client app.
+              additionalProperties: { type: string }
+    SendToSessionRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, instance_id, msg_type, payload]
+      properties:
+        user_id:
+          type: string
+          description: User who owns the session.
+        instance_id:
+          type: string
+          description: Instance ID of the session.
+        msg_type:
+          type: string
+          description: Message type your client code listens for.
+        payload: { $ref: '#/components/schemas/Payload' }
+        ack_timeout_ms:
+          type: integer
+          description: How long to wait for an acknowledgement, in milliseconds. `0` or less does not wait.
+    SendToUsersRequest:
+      type: object
+      additionalProperties: false
+      required: [user_ids, msg_type, payload]
+      properties:
+        user_ids:
+          type: array
+          minItems: 1
+          items: { type: string }
+          description: Users who receive the message.
+        msg_type:
+          type: string
+          description: Message type your client code listens for.
+        payload: { $ref: '#/components/schemas/Payload' }
+    BroadcastRequest:
+      type: object
+      additionalProperties: false
+      required: [target, msg_type, payload]
+      properties:
+        target:
+          type: string
+          enum: [all, authenticated, anonymous]
+          description: Which connections receive the message.
+        msg_type:
+          type: string
+          description: Message type your client code listens for.
+        payload: { $ref: '#/components/schemas/Payload' }
+        instance_ids:
+          type: array
+          items: { type: string }
+          description: Anonymous connections to send to. Empty or missing means all of them. Only read when `target` is `anonymous`.
+    SentResult:
+      type: object
+      required: [sent]
+      properties:
+        sent: { type: boolean, const: true, description: Always `true`. The message was accepted. }
+    AckResult:
+      type: object
+      required: [acked]
+      properties:
+        acked: { type: boolean, description: Whether a client acknowledged before the timeout. }
+    Session:
+      type: object
+      required: [instance_id, holder_id, connection_type, status, connected_at]
+      properties:
+        instance_id:
+          type: string
+          description: Identifies the client, for example one browser tab.
+        holder_id:
+          type: string
+          description: Container ID of the server instance that holds the session. Empty while `transferring`.
+        connection_type:
+          type: string
+          enum: [gobwas, long_polling, unknown]
+          description: Transport. `gobwas` is WebSocket.
+        status:
+          type: string
+          enum: [connected, temp_disconnected, transferring, unknown]
+          description: '`temp_disconnected` waits for a reconnect. `transferring` means its instance shut down and any other can take over.'
+        connected_at:
+          type: string
+          format: date-time
+          description: When the session connected.
+    Health:
+      type: object
+      required: [healthy]
+      properties:
+        healthy: { type: boolean, description: Whether the instance is healthy. }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable error name. See [Error codes](/docs/reference/error-codes/).
+            message:
+              type: string
+              description: Explanation for humans.

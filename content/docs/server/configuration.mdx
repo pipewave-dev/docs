@@ -1,113 +1,289 @@
 ---
-title: "Server configuration reference"
-description: pipewave-server reads the same core configuration sections as embedded mode plus a container-only SERVER section covering the admin listener and API keys.
+title: "Configuration"
+description: Every pipewave-server configuration key with its type, default and effect, how to split configuration over several YAML files, and a minimal file that boots.
 ---
 
-`pipewave-server` shares its core configuration format with embedded mode — database,
-pubsub, and worker pool settings all use the same keys — and adds one section specific
-to running as a standalone container.
+`pipewave-server` reads YAML files and nothing else. The `SERVER` section configures the listeners,
+API keys and callbacks. All other sections are shared with
+[embedded mode](/docs/embedded/configuration/) and are listed here too, so this page is complete on
+its own.
 
-This page documents that container-only `SERVER` configuration section, including the
-admin listener address and API key setup, plus how to layer multiple config files.
+## A minimal file
 
-## Loading and overrides
+These are the keys you must set. Everything else has a default.
 
-Pass one or more YAML files with a comma-separated `-config` flag; later files
-override earlier ones:
-
-```bash
-go run ./cmd/pipewave-server -config base.yaml,production.yaml
-```
-
-`APP_`-prefixed environment-variable overrides are currently non-functional (a known
-`koanf` library bug). Use additional `-config` override files instead.
-
-Two required values outside `SERVER:` you must set:
-
-- `INFO.ENV` — e.g. `development`, `staging`, or `production` (boot panics if blank).
-- `ANONYMOUS_INSTANCE.SECRET` — HMAC secret for server-issued anonymous instance IDs;
-  must be stable and shared across all replicas.
-
-## The `SERVER` section
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `CLIENT_ADDR` | `:8080` | public client listener |
-| `ADMIN_ADDR` | `:8081` | private admin listener |
-| `API_KEYS` | — (required) | static admin API keys; several allowed for rotation |
-| `REPOSITORY` | `postgres` | `postgres` or `dynamodb` |
-| `AUTH.MODE` | — (required) | `webhook` or `jwt` (see [Webhooks](/docs/server/webhook/)) |
-| `AUTH.JWT.JWKS_URL` / `AUTH.JWT.PUBLIC_KEY_PEM_FILE` | — | key source for `jwt` mode (exactly one required) |
-| `AUTH.JWT.USER_ID_CLAIM` | `sub` | claim mapped to `user_id` |
-| `AUTH.JWT.METADATA_CLAIMS` | `[]` | string claims copied into connection metadata |
-| `CALLBACKS.BASE_URL` | — (required) | single URL that receives all callbacks |
-| `CALLBACKS.SIGNATURE.SIGNING_KEY_FILE` | `webhook_ed25519.key` | Ed25519 seed (base64); generated with `0600` perms on first boot if absent |
-| `CALLBACKS.SIGNATURE.MODE` | `enabled` | `enabled` or `disabled` (disable only behind mTLS / internal networks) |
-| `CALLBACKS.HANDLE_MESSAGE.MODE` | `sync` | `sync`, `forward`, or `disabled` |
-| `CALLBACKS.HANDLE_MESSAGE.TIMEOUT` | `5s` | sync `handle_message` deadline |
-| `CALLBACKS.SYNC_TIMEOUT` | `3s` | `inspect_token` / `on_new_connection` deadline |
-| `CALLBACKS.ASYNC_RETRY_MAX` | `6` | delivery attempts per async event |
-| `CALLBACKS.ASYNC_BACKOFF` | `["1s","5s","30s","2m","10m"]` | async retry schedule; the last value repeats for further attempts |
-| `CALLBACKS.SYNC_RETRY.MAX` | `1` | sync attempts. `1` means a single try, no retry |
-| `CALLBACKS.SYNC_RETRY.BACKOFF` | `100ms` | delay between sync retries |
-| `CALLBACKS.BREAKER.THRESHOLD` | `5` | consecutive transport/5xx failures before the breaker opens |
-| `CALLBACKS.BREAKER.COOLDOWN` | `10s` | how long the breaker stays open |
-| `CALLBACKS.PING.ENABLED` | `false` | enable periodic backend health pings |
-| `CALLBACKS.PING.PATH` | `/pipewave/ping` | appended to `BASE_URL` — see the caveat below |
-| `CALLBACKS.PING.INTERVAL` | `30s` | ping frequency |
-| `CALLBACKS.PING.TIMEOUT` | `3s` | per-ping deadline |
-| `CALLBACKS.PING.FAIL_THRESHOLD` | `3` | consecutive ping failures before the backend is marked unhealthy |
-| `CALLBACKS.UNHEALTHY_ACTION` | `log-only` | `log-only` or `shutdown` |
-| `CALLBACKS.BREAKER_OPEN_SHUTDOWN` | `0s` (disabled) | mark unhealthy if the breaker stays open this long |
-
-### Two caveats on `PING`
-
-- **The defaults apply only when `PING.ENABLED: true`.** The whole defaulting block
-  sits inside that condition, so with ping disabled these fields stay at their zero
-  values rather than the values above.
-- **`PING.BOOT_CHECK` is not a config knob.** It exists in the struct, but the loader
-  forces it to `true` whenever ping is enabled. You cannot turn it off — enabling ping
-  always means the boot check runs, and a failing boot check is fatal.
-
-### `SIGNATURE.MODE: disabled` consequences
-
-Turning signing off does more than omit a header:
-
-- No key file is generated or read. `SIGNING_KEY_FILE` is ignored entirely and the
-  signer is left unset.
-- The `X-Pipewave-Signature` header is not sent at all.
-- `GET /api/v1/webhook/public-key` returns 404 with
-  `{"error": "webhook signature is disabled"}`.
-
-Your receiver therefore has no way to authenticate callbacks. Only do this when the
-transport itself is trusted — mTLS or a private network.
-
-## Example
-
-```yaml
+```yaml title="config.yaml"
 INFO:
-  ENV: "development"
-
-ANONYMOUS_INSTANCE:
-  SECRET: "dev-anonymous-instance-secret-change-me"
+  ENV: "production"
 
 AUTO_MIGRATION: true
 
+ANONYMOUS_INSTANCE:
+  SECRET: "replace-with-a-long-random-string"
+
+VALKEY:
+  PRIMARY_ADDRESS: "valkey:6379"
+  PASSWORD: "valkeypass"
+
+POSTGRES:
+  HOST: "postgres"
+  PORT: 5432
+  DB_NAME: "pipewave"
+  USER: "pipewave"
+  PASSWORD: "pipewave"
+  SSL_MODE: "disable" # use "require" when the database is not on a private network
+
 SERVER:
-  CLIENT_ADDR: ":8080"
-  ADMIN_ADDR: ":8081"
-  API_KEYS: ["change-me"]
-  REPOSITORY: "postgres"
+  API_KEYS: ["change-me-123"]
   AUTH:
     MODE: "webhook"
   CALLBACKS:
-    BASE_URL: "http://localhost:9000/pipewave/callback"
-    SIGNATURE:
-      MODE: "enabled"
-      SIGNING_KEY_FILE: "webhook_ed25519.key"
-    HANDLE_MESSAGE:
-      MODE: "sync"
-      TIMEOUT: "5s"
-    SYNC_TIMEOUT: "3s"
-    ASYNC_RETRY_MAX: 6
+    BASE_URL: "http://backend:9000/pipewave/callback"
 ```
+
+If your frontend is on another origin, which is the usual case, add [`CORS`](#cors) as well.
+
+## Load and override files
+
+`-config` takes one path or several separated by commas. Later files override earlier ones key by
+key, and lists are replaced as a whole. Every file must exist.
+
+```bash
+pipewave-server -config base.yaml,production.yaml
+```
+
+Keep secrets in a separate file that your secret manager mounts:
+
+```yaml title="secrets.yaml"
+POSTGRES:
+  PASSWORD: "..."
+VALKEY:
+  PASSWORD: "..."
+SERVER:
+  API_KEYS: ["..."]
+```
+
+<Callout type="warn" title="Environment variables do not override keys">
+Variables such as `APP_POSTGRES__HOST` are ignored in this version, and `${VAR}` inside a YAML file is
+not expanded. Use an override file.
+</Callout>
+
+<Callout type="warn" title="Use paths relative to the working directory">
+Absolute paths are read by one part of the server as written and by another as relative to the
+working directory. `-config config.yaml`, started in the directory that holds the file, works
+everywhere. [Deployment](/docs/server/deployment/#run-with-docker-compose) shows this for containers.
+</Callout>
+
+Durations are strings such as `500ms`, `30s` or `10m`. An invalid value stops the server at startup
+with a message that names the problem.
+
+## SERVER
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `CLIENT_ADDR` | `:8080` | Public listener for browsers and apps |
+| `ADMIN_ADDR` | `:8081` | Private listener for the admin API and `/healthz` |
+| `API_KEYS` | none, **required** | List of admin API keys. Several are allowed, so you can rotate |
+| `REPOSITORY` | `postgres` | `postgres` or `dynamodb`. Read the [DynamoDB limits](/docs/server/deployment/#current-limits) first |
+
+### SERVER.AUTH
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `MODE` | none, **required** | `webhook` sends [`inspect_token`](/docs/server/webhook/#inspect_token). `jwt` [verifies tokens locally](/docs/server/webhook/#jwt-mode) |
+| `JWT.JWKS_URL` | none | Key set URL. Set this or the PEM file in `jwt` mode. If both are set, this one is used |
+| `JWT.PUBLIC_KEY_PEM_FILE` | none | Path to a public key in PEM (PKIX) format |
+| `JWT.USER_ID_CLAIM` | `sub` | Claim that holds the user id. It must be a string |
+| `JWT.METADATA_CLAIMS` | `[]` | String claims to copy into the session metadata |
+
+JWT mode checks the signature and `exp`. It does **not** check the audience (`aud`) or the issuer
+(`iss`), and there is no setting for it. A valid token that the same key signed for another
+application is accepted, so use a key that signs tokens for this application only.
+
+### SERVER.CALLBACKS
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `BASE_URL` | none, **required** | The URL that receives callbacks. Required in `jwt` mode and with pubsub too |
+| `SIGNATURE.MODE` | `enabled` | `enabled` or `disabled` |
+| `SIGNATURE.SIGNING_KEY_FILE` | `webhook_ed25519.key` | Base64 of a 32-byte Ed25519 seed. Created on first start when missing. All replicas need the same file |
+| `HANDLE_MESSAGE.MODE` | `sync` | `sync`, `forward` or `disabled`, [compared here](/docs/server/webhook/#choose-how-messages-are-delivered) |
+| `HANDLE_MESSAGE.TIMEOUT` | `5s` | Deadline of one `handle_message` attempt |
+| `SYNC_TIMEOUT` | `3s` | Deadline of one `inspect_token` or `on_new_connection` attempt |
+| `SYNC_RETRY.MAX` | `1` | Total attempts for a synchronous event. `1` means no retry |
+| `SYNC_RETRY.BACKOFF` | `100ms` | Pause between those attempts |
+| `BREAKER.THRESHOLD` | `5` | Failures in a row that open the circuit breaker |
+| `BREAKER.COOLDOWN` | `10s` | How long it stays open before requests are tried again |
+| `ASYNC_RETRY_MAX` | `6` | Total webhook attempts for an asynchronous event |
+| `ASYNC_BACKOFF` | `["1s", "5s", "30s", "2m", "10m"]` | Pauses between those attempts. The last value repeats |
+| `TRANSPORT` | `webhook` | `webhook` or `pubsub`, for asynchronous events only |
+| `PUBSUB.DRIVER` | `natsjs` | The only accepted value |
+| `PUBSUB.URL` | none | Required when `TRANSPORT` is `pubsub` |
+| `PUBSUB.STREAM` | `PIPEWAVE_EVENTS` | JetStream stream name |
+| `PUBSUB.SUBJECT_PREFIX` | `pipewave.events` | First part of each subject |
+| `PING.ENABLED` | `false` | Check your backend at startup and then on a timer |
+| `PING.PATH` | `/pipewave/ping` | Appended to `BASE_URL` as text. [See the resulting URL](/docs/server/webhook/#the-ping-event) |
+| `PING.INTERVAL` | `30s` | Time between pings |
+| `PING.TIMEOUT` | `3s` | Deadline of one ping |
+| `PING.FAIL_THRESHOLD` | `3` | Failed pings in a row that mark your backend unhealthy |
+| `UNHEALTHY_ACTION` | `log-only` | `log-only`, or `shutdown` to exit with code 1 |
+| `BREAKER_OPEN_SHUTDOWN` | `0s`, off | Also mark the backend unhealthy when the breaker stays open this long. [Has a limitation](/docs/server/deployment/#current-limits) |
+
+`PING.BOOT_CHECK` exists in the file format, but it is always on when ping is enabled.
+
+## INFO
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ENV` | none, **required** | Environment name, any text |
+| `POD_NAME` | empty | Informational, shown in some log lines |
+| `CONTAINER_ID` | IP address plus 8 random characters | Identifies this replica to the others. Leave it out: two replicas with the same value break message routing |
+
+## Storage
+
+### AUTO_MIGRATION
+
+| Value | Effect |
+| --- | --- |
+| `true` | Creates or upgrades the database schema at startup |
+| `false`, default | Checks the schema and exits if it is missing or older than this version expects |
+
+### VALKEY
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `PRIMARY_ADDRESS` | none, **required** | `host:port` |
+| `REPLICA_ADDRESS` | the primary | `host:port` for cache reads |
+| `PASSWORD` | empty | |
+| `DB_INDEX` | `0` | Database number |
+
+TLS, ACL user names and cluster mode cannot be configured.
+
+### POSTGRES
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `HOST`, `PORT`, `DB_NAME`, `USER`, `PASSWORD` | none, **required** | Avoid spaces and quotes in the password, because it is not escaped |
+| `SSL_MODE` | `prefer` | Passed to the driver: `disable`, `prefer`, `require`, `verify-ca` or `verify-full` |
+| `MAX_CONNS` | driver default | Pool size per replica |
+| `MIN_CONNS` | driver default | Connections kept open |
+
+`CREATE_TABLES` has no effect. `AUTO_MIGRATION` decides.
+
+### DYNAMODB
+
+Used when `SERVER.REPOSITORY` is `dynamodb`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `REGION` | none | AWS region |
+| `ENDPOINT` | none | Custom endpoint, for example DynamoDB Local |
+| `ROLE` | none | IAM role to use |
+| `STATIC_ACCESS_KEY`, `STATIC_SECRET_KEY` | none | Static credentials |
+| `TABLES.ACTIVE_CONNECTION`, `TABLES.USER`, `TABLES.PENDING_MESSAGE` | none, **required** | Table names |
+| `TABLES.DEVICE` | `devices` | Table for push devices |
+
+`CREATE_TABLES` and `PROFILE` have no effect.
+
+## Sessions and connections
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ANONYMOUS_INSTANCE.SECRET` | none, **required** | Signs the ids of anonymous sessions. Must be the same on all replicas |
+| `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` | `60s` | A session without a heartbeat for this long counts as offline. SDK clients send one about every 30 s, so stay above that |
+| `ACTIVE_CONNECTION.PENDING_MSG_TTL` | twice the cutoff | How long a message for a reconnecting session is kept. At least the cutoff |
+| `ACTIVE_CONNECTION.MAX_CONNECTIONS` | `0`, no limit | WebSocket connections per replica |
+| `PING_CHECKER.PING_IDLE_AFTER` | `20s` | Ping a WebSocket after this much silence. Checked every 10 s |
+| `PING_CHECKER.PONG_TIMEOUT` | `3s` | Close the connection when no pong arrives in this time |
+
+## RATE_LIMITER
+
+Counters are kept in memory by each replica. A rate is per second, a burst is the size of the bucket,
+and a burst cannot be smaller than its rate.
+
+| Keys | Default | Applies to |
+| --- | --- | --- |
+| `USER_RATE`, `USER_BURST` | `30`, `60` | Frames from one user, shared by all sessions of that user. Heartbeats and acknowledgements count too |
+| `ANONYMOUS_RATE`, `ANONYMOUS_BURST` | `5`, `10` | Frames from one anonymous session |
+| `CONTROL_FRAME_RATE`, `CONTROL_FRAME_BURST` | `5`, `10` | WebSocket ping frames on one connection |
+| `ISSUE_TOKEN_IP_RATE`, `ISSUE_TOKEN_IP_BURST` | `5`, `20` | `POST /issue-tmp-token` per client IP |
+| `DEVICE_IP_RATE`, `DEVICE_IP_BURST` | `2`, `10` | `/api/v1/devices` per client IP |
+
+The last two need the real client address. Behind a proxy, set `EXTRACT_HEADER.IP_HEADER`, or all
+clients share the proxy's bucket.
+
+## EXTRACT_HEADER
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `IP_HEADER` | empty | Header that holds the client IP, for example `X-Real-IP`. The first comma-separated value is used, so your proxy must **overwrite** the header, not append to it |
+| `TRACE_ID_HEADER` | empty | Header that holds a request id, for example `X-Request-Id`. One is generated when it is missing |
+
+## CORS
+
+Browsers on another origin need this for the token, long-polling and device endpoints.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ENABLED` | `false` | When true, at least one of the lists must have an entry |
+| `EXACTLY_ORIGINS` | `[]` | Allowed origins, compared exactly. They are honoured even when `ENABLED` is false |
+| `REGEX_ORIGINS` | `[]` | Regular expressions that must match the whole origin |
+
+```yaml
+CORS:
+  ENABLED: true
+  EXACTLY_ORIGINS: ["https://app.example.com"]
+  REGEX_ORIGINS: ['https://[a-z0-9-]+\.preview\.example\.com']
+```
+
+The WebSocket endpoint does not check the origin. It is protected by the single-use connection
+token.
+
+## WORKER_POOL
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `WORKERS` | number of CPUs, at least 8 | Workers that process incoming messages. In `sync` mode a worker waits for your backend, so raise this when `handle_message` is slow |
+| `BUFFER` | `4096` | Tasks that can wait |
+| `UPPER_THRESHOLD` | three quarters of `BUFFER` | Above this many waiting tasks, `/healthz` returns 503 |
+| `LOWER_THRESHOLD` | a quarter of `BUFFER` | Below this it returns 200 again |
+
+## METRICS
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ENABLED` | `false` | Start the Prometheus listener |
+| `PORT` | `9090` | Its port, on all interfaces and without authentication |
+| `PATH` | `/metrics` | Its path |
+| `MSG_TYPE_ALLOWLIST` | `[]` | Message types that get their own label, 1 to 32 printable ASCII characters each. All others are counted as `other` |
+
+## OTEL
+
+Traces only. Metrics use the section above.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ENABLED` | `false` | Export traces |
+| `EXPORTER_TYPE` | `discard` | `discard`, `stdout`, `otlp-grpc` or `otlp-http`. The value `file` stops the server at startup in this version |
+| `COLLECTOR_ENDPOINT` | empty | Required for the `otlp` exporters |
+| `COLLECTOR_INSECURE` | `false` | Connect without TLS |
+| `LOG_LEVEL` | `0` | `-4` debug, `0` info, `4` warn, `8` error |
+
+`AUTO_INSTRUMENTATION` has no effect, and `FILE_PATH` is used only by `file`.
+
+## PUSH
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ENABLED` | `false` | Allow the `push` option on [send to user](/docs/server/rest-admin-api/#send-to-one-user) |
+| `PROVIDER` | `fcm` | The only accepted value |
+| `FCM.SERVICE_ACCOUNT_JSON` | empty | **Path** to the service account file. Checked at startup when push is enabled |
+| `STALE_AFTER` | `720h` | [Cleanup](/docs/server/rest-admin-api/#clean-up) removes devices that were not seen for this long |
+
+[Push notifications](/docs/guides/push-notifications/) covers the Firebase side.
+
+## Related
+
+- [Deployment](/docs/server/deployment/)
+- [Webhooks](/docs/server/webhook/)
+- [Embedded configuration](/docs/embedded/configuration/) for the same keys in Go

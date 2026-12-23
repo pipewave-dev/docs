@@ -1,26 +1,65 @@
 ---
 title: "IsHealthy"
-description: IsHealthy reports whether the Pipewave instance has finished initializing and is ready to accept connections, intended for Kubernetes readiness probes.
+description: IsHealthy tells you whether this instance should receive new connections. It is false while starting, while shutting down and while the worker queue is overloaded.
 ---
 
-`IsHealthy` returns whether the Pipewave instance is fully initialized and ready to
-handle connections. Wire it into a health check endpoint for use as a Kubernetes
-readiness probe or similar orchestration check.
+`IsHealthy` reports whether this instance is ready for new connections. Connect it to your readiness
+probe, so that the load balancer only uses instances that can take more work.
 
-```go
-if pw.IsHealthy() {
-    // Instance is ready
+## Signature
+
+```go title="Signature: pipewave.ModuleDelivery"
+IsHealthy() bool
+```
+
+It takes no parameters, returns no error, and reads one value in memory, so probes can call it often.
+
+## Behaviour
+
+| Moment | Result |
+|---|---|
+| Up to half a second after `pipewave.New` | `false` |
+| Normal operation | `true` |
+| More than [`UPPER_THRESHOLD`](/docs/embedded/configuration/#worker_pool) jobs waiting | `false`, until fewer than `LOWER_THRESHOLD` are waiting |
+| From the call to [Shutdown](/docs/embedded/module-api/shutdown/) | `false`, for good |
+
+- An unhealthy instance registers no new WebSocket connections. A client that is sent there anyway
+  gets no HTTP error, so take the instance out of rotation quickly. Open connections keep working.
+- It does **not** check PostgreSQL or Valkey. Add your own checks if you want them in the probe.
+- It only describes this instance.
+
+## Example
+
+```go title="probes.go"
+package app
+
+import (
+    "net/http"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// MountProbes adds a readiness and a liveness endpoint.
+func MountProbes(mux *http.ServeMux, pw pipewave.ModuleDelivery) {
+    mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+        if !pw.IsHealthy() {
+            http.Error(w, "not ready", http.StatusServiceUnavailable)
+            return
+        }
+        w.WriteHeader(http.StatusOK)
+    })
+    mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
+        w.WriteHeader(http.StatusOK)
+    })
 }
 ```
 
-Useful for Kubernetes readiness probes or health check endpoints:
+## Notes
 
-```go
-http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-    if !pw.IsHealthy() {
-        w.WriteHeader(http.StatusServiceUnavailable)
-        return
-    }
-    w.WriteHeader(http.StatusOK)
-})
-```
+Use it for **readiness**, not liveness. An overloaded instance recovers by itself, and restarting it
+would disconnect all its clients.
+
+## Related
+
+- [Shutdown](/docs/embedded/module-api/shutdown/)
+- [WorkerPoolStats](/docs/embedded/module-api/monitoring/#workerpoolstats)

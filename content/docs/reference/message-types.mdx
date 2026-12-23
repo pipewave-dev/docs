@@ -1,48 +1,71 @@
 ---
-title: "Built-in message type reference"
-description: Reference for Pipewave's reserved, transport-level message types, distinct from the application-defined message types your HandleMessage implementation dispatches on.
+title: Built-in message type reference
+description: The rules for naming your own message types, the "error" type and control frames that Pipewave reserves, and which of them your handlers can see.
 ---
 
-Beyond the application message types you define yourself, Pipewave reserves a small
-number of message types for transport-level signaling such as acknowledgment frames.
-This page lists each reserved type, its byte value, and the frame shape it carries.
+A message type is a string that you choose, such as `CHAT_SEND`. Pipewave reserves one
+string, `error`, and two control frames that never reach your code. Everything else is
+yours.
 
-Application message types never collide with these, since reserved types travel on an
-internal path and are never surfaced to your message handler.
+## Your own message types
 
-## Reserved message types
+| Rule | Detail |
+|---|---|
+| Length | 1 to 255 bytes in UTF-8 |
+| Characters | Any. Upper-case ASCII with underscores is easy to read in logs and metrics |
+| Case | `chat` and `CHAT` are different types |
+| Not allowed | The empty string. As a return value of `HandleMessage` it means "no reply" |
+| Avoid | `error`, which Pipewave uses |
 
-Pipewave's Go source defines a `MessageType` string type with three reserved
-constants:
+Types need no registration. If no handler on the client listens for a type, the message is
+ignored.
 
-| Constant | Value | Wire encoding |
+A reply can have the request's type or a different one. Choose the **same** type if the
+client uses [`sendWaitAck`](/docs/sdk/core/#sendwaitack), which only accepts a reply of the
+type it sent.
+
+## Reserved types
+
+| Name in Go | On the wire | Sent by | Visible to your code |
+|---|---|---|---|
+| `MessageTypeError` | Normal frame with type `error` | Server, for a frame it could not decode | Yes, with `onError('error', …)` in the SDK |
+| `MessageTypeHeartbeat` | Control frame `0xCA` | Client, answered by the server | No |
+| `MessageTypeAck` | Control frame `0xCB` | Client | No |
+
+The Go constants are in `github.com/pipewave-dev/go-pkg/core/service/websocket`. The two
+control constants have internal values that never appear on the wire. Control frames have no
+message type and carry a code byte instead, as described in the
+[wire protocol](/docs/reference/wire-protocol/#control-frames), so your types cannot collide
+with them.
+
+## Errors use your message type
+
+Only undecodable frames arrive as `error`. When `HandleMessage` returns an error or the rate
+limit applies, the client gets the error **under the type it sent**, with `responseToId` set
+to the request ID. In the SDK these go to `onError(msgType, …)` or `usePipewaveError`, never
+to the message handler. See
+[Errors sent to clients](/docs/reference/error-codes/#errors-sent-to-clients).
+
+## Two kinds of acknowledgement
+
+They sound alike but are unrelated:
+
+| | `SendToUserWithAck`, `SendToSessionWithAck` | `sendWaitAck` |
 |---|---|---|
-| `MessageTypeHeartbeat` | `"\x00hb"` | control frame, control code `0xCA` |
-| `MessageTypeAck` | `"\x00ack"` | control frame, control code `0xCB` |
-| `MessageTypeError` | `"error"` | ordinary `msgType` frame (not a control frame) |
+| Direction | Server to client | Client to server |
+| Mechanism | Control frame `0xCB`, sent by the SDK by itself | A normal reply from `HandleMessage` with the same type |
+| Confirms | The SDK received the message | Your handler ran and returned a result |
 
-`MessageTypeHeartbeat` and `MessageTypeAck` both begin with a `\x00` byte, a value no
-UTF-8-encoded application message type can produce, so a user-defined type can never
-collide with them. On the wire they are not sent as `msgType` bytes at all — they are
-encoded as control frames (`msgType` length byte `0`, followed by a single control-code
-byte) as described in the [wire protocol reference](/docs/reference/wire-protocol/).
+[Acknowledgements](/docs/guides/acknowledgements/) shows both in use.
 
-`MessageTypeError` is deliberately different: it identifies a server-generated
-protocol-error response (for example, an undecodable request), but it is encoded as a
-normal, non-empty `msgType` frame rather than a control frame. The comment in source
-explains why: an empty `msgType` is treated as a control frame on encode, so
-`MessageTypeError` exists specifically to give error responses a non-empty `msgType`
-and keep them out of the control-frame path.
+## Message types in metrics
 
-## How these surface to application code
+`pipewave_client_messages_total` reports a type by name only if it is listed in
+`METRICS.MSG_TYPE_ALLOWLIST`. All others are counted as `other`. Clients choose the type, so
+an open list would let them create unlimited time series. See
+[Observability](/docs/guides/observability/).
 
-- **Heartbeat and ack frames** are consumed by the transport layer and never reach
-  your `HandleMessage` implementation or an SDK's `onMessage` callback for an
-  application message type.
-- Client SDKs use the ack control frame internally to implement
-  `sendWaitAck` / `SendToUserWithAck` / `SendToSessionWithAck` — see the
-  [wire protocol reference](/docs/reference/wire-protocol/) for the frame fields
-  involved (`ackId`, `responseToId`).
-- Application message types (the strings you pass as `msgType` when sending, and
-  switch on in `HandleMessage`) are always ordinary, non-empty strings distinct from
-  the three reserved values above.
+## Related
+
+- [Handle messages](/docs/embedded/handle-message/)
+- [Wire protocol](/docs/reference/wire-protocol/)

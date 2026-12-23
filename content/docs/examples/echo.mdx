@@ -1,0 +1,292 @@
+---
+title: "Example: echo"
+description: The smallest complete Pipewave application. A Go backend answers ECHO_REQ with ECHO_RES, and the same browser client is written in React, Vue and plain TypeScript.
+---
+
+The browser sends a text, the Go backend sends it back with a timestamp. This is the
+shortest path through everything a Pipewave application needs: a token check, a message
+handler, and a client that sends and subscribes.
+
+Source: [go-embedded-example/01-echo](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/01-echo)
+
+## Run it
+
+Ports 8080, 29103 and 29104 must be free. In the
+[example repository](/docs/examples/#get-the-code):
+
+```bash
+cd go-embedded-example/01-echo/backend
+docker compose up -d --wait   # PostgreSQL and Valkey
+go run .
+```
+
+In a second terminal, start one of the clients:
+
+```bash
+cd go-embedded-example/01-echo/frontend-react   # or frontend-vue, frontend-vanilla
+pnpm install
+pnpm dev
+```
+
+Open the printed URL, type a message and press Enter. You see `Got [hello] at 09:05:03`.
+
+<Callout type="warn" title="Not authentication">
+The examples take the access token as the user name, so anyone can be anyone. Replace that
+check before you use the code. See [Authentication](/docs/guides/authentication/).
+</Callout>
+
+## The backend
+
+### Who is connecting
+
+Pipewave calls `InspectToken` with the raw `Authorization` header and expects a user id.
+The SDK sends `Bearer <token>`, so remove the prefix:
+
+```go title="backend/main.go"
+func inspectToken(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
+	// token is the raw Authorization header, "Bearer " included.
+	userID = strings.TrimSpace(strings.TrimPrefix(token, "Bearer "))
+	if userID == "" {
+		return "", false, nil, errors.New("missing token")
+	}
+	return userID, false, nil, nil
+}
+```
+
+### What to do with a message
+
+`HandleMessage` runs for every message from a client. Payloads are bytes that Pipewave does
+not interpret; this example uses plain text.
+
+```go title="backend/handler.go"
+func (echoHandler) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (outputType string, res []byte, err error) {
+	switch inputType {
+	case MsgTypeEchoReq:
+		slog.Info("echo request", "user", auth.UserID, "message", string(data))
+		reply := fmt.Sprintf("Got [%s] at %s", data, time.Now().Format(time.TimeOnly))
+		return MsgTypeEchoRes, []byte(reply), nil
+
+	default:
+		// The error text reaches the client, so never put internal details in it.
+		return "", nil, fmt.Errorf("unsupported message type: %s", inputType)
+	}
+}
+```
+
+There are three possible outcomes:
+
+| You return | The client gets |
+|---|---|
+| an output type and bytes | a message of that type |
+| an empty output type | nothing |
+| an error | an error under the type of the request, with your error text |
+
+### Wiring
+
+```go title="backend/main.go"
+// 1. Create the module. New connects to Postgres and Valkey and panics if it cannot.
+pw := pipewave.New(pipewave.PipewaveConfig{
+	ConfigStore:       pipewave.ConfigFromStruct(config()),
+	RepositoryFactory: pwRepo.PostgresRepo,
+	QueueFactory:      pwQueue.QueueValkey,
+	PubsubFactory:     pwPubsub.PubsubValkey,
+})
+
+// 2. Tell Pipewave who is connecting and what to do with their messages.
+pw.SetFns(&pwTypes.Fns{
+	InspectToken:  inspectToken,
+	HandleMessage: echoHandler{},
+})
+
+// 3. Mount it in your own HTTP server, here under /pipewave.
+server := &http.Server{
+	Addr:    ":8080",
+	Handler: http.StripPrefix("/pipewave", pw.Mux()),
+}
+// New returns shortly before the module accepts connections. Wait for it, so that
+// no client connects too early.
+for !pw.IsHealthy() {
+	time.Sleep(50 * time.Millisecond)
+}
+go func() {
+	log.Println("listening on http://localhost:8080/pipewave")
+	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}()
+```
+
+`config()` in the same file lists the settings that have no usable default. See
+[Configuration](/docs/embedded/configuration/) for the rest.
+
+## The client
+
+All three clients do the same: create a configuration, subscribe to `ECHO_RES`, send
+`ECHO_REQ`.
+
+<Tabs items={['React','Vue','Vanilla']}>
+<Tab value="React">
+
+```tsx title="frontend-react/src/PipewaveWrapper.tsx"
+// Keep the config at module scope: a new object means a new connection.
+const config = new PipewaveModuleConfig({
+  backendEndpoint: "localhost:8080/pipewave", // no http:// or ws://
+  insecure: true, // use http and ws, for local development only
+  // Return your real access token here. This backend takes it as the user name.
+  getAccessToken: async () => "default",
+});
+```
+
+```tsx title="frontend-react/src/EchoApp.tsx"
+export default function EchoApp() {
+  const [messages, setMessages] = useState<string[]>([]);
+  const { status, isConnected, isSuspended, resetRetryCount } =
+    usePipewaveConnectionInfo();
+
+  usePipewaveMessage("ECHO_RES", async (data) => {
+    setMessages((prev) => [...prev, decoder.decode(data)]);
+  });
+
+  return (
+    <div>
+      <InputArea isConnected={isConnected} />
+      <p>
+        Status:{" "}
+        <span style={{ color: isConnected ? "green" : "red" }}>{status}</span>
+      </p>
+      {/* SUSPEND means the SDK gave up reconnecting and waits for the user. */}
+      {isSuspended && <button onClick={resetRetryCount}>Retry</button>}
+      {messages.map((msg, i) => (
+        <p key={i}>{msg}</p>
+      ))}
+    </div>
+  );
+}
+```
+
+```tsx title="frontend-react/src/EchoApp.tsx"
+const handleSend = () => {
+  if (!canSend) return;
+  send({
+    id: crypto.randomUUID(),
+    msgType: "ECHO_REQ",
+    data: encoder.encode(input),
+  }).catch(console.error); // rejects when the connection is not open
+  setInput("");
+};
+```
+
+</Tab>
+<Tab value="Vue">
+
+```ts title="frontend-vue/src/main.ts"
+const config = new PipewaveModuleConfig({
+  backendEndpoint: 'localhost:8080/pipewave', // no http:// or ws://
+  insecure: true, // use http and ws, for local development only
+  // Return your real access token here. This backend takes it as the user name.
+  getAccessToken: async () => 'default',
+})
+
+createApp(EchoApp).use(createPipewavePlugin(config)).mount('#app')
+```
+
+```vue title="frontend-vue/src/components/EchoApp.vue"
+<script setup lang="ts">
+import { ref } from 'vue'
+import { usePipewaveConnectionInfo, usePipewaveMessage } from '@pipewave/vue'
+import InputArea from './InputArea.vue'
+
+const decoder = new TextDecoder()
+const messages = ref<string[]>([])
+
+const { status, isConnected, isSuspended, resetRetryCount } = usePipewaveConnectionInfo()
+
+usePipewaveMessage('ECHO_RES', async (data) => {
+  messages.value.push(decoder.decode(data))
+})
+</script>
+
+<template>
+  <div>
+    <InputArea :is-connected="isConnected" />
+    <p>
+      Status:
+      <span :style="{ color: isConnected ? 'green' : 'red' }">{{ status }}</span>
+    </p>
+    <!-- SUSPEND means the SDK gave up reconnecting and waits for the user. -->
+    <button v-if="isSuspended" @click="resetRetryCount">Retry</button>
+    <p v-for="(msg, i) in messages" :key="i">{{ msg }}</p>
+  </div>
+</template>
+```
+
+```ts title="frontend-vue/src/components/InputArea.vue"
+const handleSend = () => {
+  if (!canSend.value) return
+  send({
+    id: crypto.randomUUID(),
+    msgType: 'ECHO_REQ',
+    data: encoder.encode(input.value),
+  }).catch(console.error) // rejects when the connection is not open
+  input.value = ''
+}
+```
+
+</Tab>
+<Tab value="Vanilla">
+
+```ts title="frontend-vanilla/src/pipewave.ts"
+import { createPipewave } from '@pipewave/vanilla'
+
+/** One client shared by the whole app. Nothing connects until `connect()` is called. */
+export const pipewave = createPipewave({
+  backendEndpoint: 'localhost:8080/pipewave', // no http:// or ws://
+  insecure: true, // use http and ws, for local development only
+  // Return your real access token here. This backend takes it as the user name.
+  getAccessToken: async () => 'default',
+})
+```
+
+```ts title="frontend-vanilla/src/EchoApp.ts"
+// Callbacks replace reactive state: render again whenever the status changes.
+pipewave.onStatusChange(async () => render())
+
+pipewave.onMessage('ECHO_RES', async (data) => {
+  const p = document.createElement('p')
+  p.textContent = decoder.decode(data)
+  messagesEl.append(p)
+})
+
+pipewave.connect()
+render()
+
+```
+
+</Tab>
+</Tabs>
+
+What differs between them:
+
+| | React | Vue | Vanilla |
+|---|---|---|---|
+| Setup | `<PipewaveProvider>` | `createPipewavePlugin` | `createPipewave` |
+| Connects | when a component with a hook is mounted | when a component with a composable is mounted | when you call `connect()` |
+| Status | value from the hook | ref | `getStatus()` and `onStatusChange` |
+
+### Older React versions
+
+The example uses React 19, and `@pipewave/react` works with React 17 or newer. To try React 18:
+
+```bash
+cd go-embedded-example/01-echo/frontend-react
+pnpm add react@18 react-dom@18
+pnpm add -D @types/react@18 @types/react-dom@18
+```
+
+React 17 also needs `ReactDOM.render` instead of `createRoot` in `src/main.tsx`.
+
+## Next
+
+- [Chat from scratch](/docs/examples/chat/): send messages between users
+- [Hooks demo](/docs/examples/hooks/): push messages without a request
+- [React](/docs/sdk/react/), [Vue](/docs/sdk/vue/) and [vanilla](/docs/sdk/vanilla/) reference

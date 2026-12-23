@@ -1,0 +1,71 @@
+---
+title: "UnregisterDevice"
+description: UnregisterDevice removes a Firebase Cloud Messaging token from a user so the device no longer receives their notifications. Call it when the user signs out.
+---
+
+`UnregisterDevice` removes a device from a user. Call it on sign-out, so that notifications for that
+person no longer appear on the device.
+
+## Signature
+
+```go title="Signature"
+UnregisterDevice(ctx context.Context, userID string, token string) aerror.AError
+```
+
+## Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database query |
+| `userID` | `string` | Owner of the device |
+| `token` | `string` | The FCM token given to [RegisterDevice](/docs/embedded/module-api/register-device/) |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | The device is gone. Also returned when the token is unknown or belongs to another user |
+| `ErrValidateRequired` | `userID` or `token` is empty |
+| `ErrUnexpectedDatabase` | The device could not be removed |
+
+## Behaviour
+
+- Only a token that belongs to `userID` is removed, so one user cannot remove another user's device.
+- It takes effect on all instances at once, because devices are stored in the database.
+- The token itself stays valid at Firebase. If the app registers it again, notifications resume.
+
+There is no method to list or remove all devices of a user. Keep the tokens yourself if you need
+"sign out everywhere".
+
+## Example
+
+```go title="sign_out.go"
+package app
+
+import (
+    "context"
+    "fmt"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// SignOut removes the device, then closes the tab that signed out.
+// fcmToken is empty for clients without push.
+func SignOut(ctx context.Context, pw pipewave.ModuleDelivery, userID, instanceID, fcmToken string) error {
+    if fcmToken != "" {
+        if aErr := pw.Services().UnregisterDevice(ctx, userID, fcmToken); aErr != nil {
+            return fmt.Errorf("unregister device: %w", aErr)
+        }
+    }
+    if aErr := pw.Services().DisconnectSession(ctx, userID, instanceID); aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+## Related
+
+- [RegisterDevice](/docs/embedded/module-api/register-device/)
+- [CleanUp](/docs/embedded/module-api/clean-up/): removes devices that were not seen for a long time
+- [Push notifications](/docs/guides/push-notifications/)
