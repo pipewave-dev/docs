@@ -1,0 +1,11 @@
+[build]
+  command = "pnpm build"
+  publish = "out"
+
+[build.environment]
+  NODE_VERSION = "24"
+  PNPM_VERSION = "12.18.0"
+  # The site is a static export; it does not need Netlify's Next.js runtime.
+  NETLIFY_NEXT_PLUGIN_SKIP = "true"
+
+# Do not add a blanket trailing-slash redirect: /api/search is a bare file.
