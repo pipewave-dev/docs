@@ -8,8 +8,8 @@ const FEATURES = [
     body: 'If a client briefly loses its connection, messages produced during the gap are still delivered once it reconnects. Clients do not silently miss messages.',
   },
   {
-    title: 'Horizontal scale without full spanout',
-    body: 'Instances coordinate through pubsub, so a message is delivered to the instance holding the target session rather than being broadcast to every container.',
+    title: 'Targeted routing across instances',
+    body: 'Instances coordinate through pubsub, so a message is routed to the instance holding the target session instead of being broadcast to every container.',
   },
   {
     title: 'Pluggable adapters',
@@ -28,7 +28,11 @@ const FEATURES = [
 export default function Features() {
   return (
     <section className="mx-auto max-w-5xl px-6 py-16">
-      <h2 className="text-center text-3xl font-bold">What you get</h2>
+      <h2 className="text-center text-3xl font-bold">WebSocket complexity, handled</h2>
+      <p className="mx-auto mt-4 max-w-2xl text-center text-fd-muted-foreground">
+        Pipewave packages transport fallback, reconnect safety, user-aware delivery,
+        multi-instance routing, and developer tooling into one real-time stack.
+      </p>
       <div className="mt-10 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
         {FEATURES.map((f) => (
           <div key={f.title} className="rounded-xl border border-fd-border p-6">
