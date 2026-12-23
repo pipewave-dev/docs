@@ -1,20 +1,84 @@
 ---
 title: "SendToSession"
-description: SendToSession delivers a message to one specific session of a user, identified by instance ID, for targeting a single tab or device instead of all of a user's sessions.
+description: SendToSession delivers a message to one session of a user, a single tab or device, and keeps it while that session is reconnecting or moving to another instance.
 ---
 
-`SendToSession` targets a single session of a user by its `instanceID`, rather than all
-of that user's active sessions. Use it when a message is relevant to one particular
-tab or device — for example, confirming an action that was only initiated there.
+`SendToSession` sends a message to one tab or device instead of all of a user's sessions. Use
+it to answer the client that asked, or to continue work that belongs to one screen.
 
-```go
-aErr := h.i.Services().SendToSession(ctx, userID, instanceID, msgType, payload)
+## Signature
+
+```go title="Signature"
+SendToSession(ctx context.Context, userID string, instanceID string, msgType string, payload []byte) aerror.AError
 ```
 
-Use this when you need to target a specific tab or device rather than all connections of a user.
+## Parameters
 
-Pipewave routes this more intentionally:
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database lookup and publishing |
+| `userID` | `string` | Owner of the session. Must not be empty |
+| `instanceID` | `string` | The session, from `auth.InstanceID` in a callback or from [GetUserSessions](/docs/embedded/module-api/get-user-sessions/). Must not be empty |
+| `msgType` | `string` | Message type the client listens for, 1 to 255 bytes |
+| `payload` | `[]byte` | Content of the message. **Must not be nil** |
 
-- direct send if the target is local
-- targeted cross-container routing if another holder owns it
-- reconnect-window buffering for authenticated sessions that are temporarily disconnected
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | The message was accepted. Also returned when the session does not exist |
+| `ErrUnexpectedDatabase` | The session could not be read, or the message could not be stored for a moving session |
+
+An empty `userID` or `instanceID` panics. A nil `payload` panics when the session is not
+connected to this instance. A failure to reach another instance is logged, not returned.
+
+## Behaviour
+
+| Session state | What happens |
+|---|---|
+| Connected, this instance | Written to the connection, without a database query |
+| Connected, another instance | Published to that instance, which delivers it |
+| Reconnecting (`temp_disconnected`) | Stored, then replayed in order when the client returns within the [reconnect window](/docs/embedded/configuration/#active_connection) |
+| Moving off a stopping instance (`transferring`) | Stored, then replayed by the instance the client connects to next |
+| Unknown or expired | Dropped, with a warning in the log |
+
+A session keeps its `instanceID` when it reconnects. A page reload usually creates a new one.
+
+## Example
+
+```go title="export.go"
+package app
+
+import (
+    "context"
+    "encoding/json"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+// ReportProgress updates only the tab that started the export.
+func ReportProgress(ctx context.Context, pw pipewave.ModuleDelivery, requester pwTypes.WebsocketAuth, percent int) error {
+    payload, err := json.Marshal(map[string]int{"percent": percent})
+    if err != nil {
+        return err
+    }
+    aErr := pw.Services().SendToSession(ctx, requester.UserID, requester.InstanceID, "EXPORT_PROGRESS", payload)
+    if aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+## Notes
+
+Anonymous sessions have no user ID, so this method cannot address them. Use
+[SendToAnonymous](/docs/embedded/module-api/send-to-anonymous/) with their instance ID.
+
+## Related
+
+- [SendToUser](/docs/embedded/module-api/send-to-user/): all sessions of the user
+- [SendToSessionWithAck](/docs/embedded/module-api/send-to-session-with-ack/): wait for a confirmation
+- [DisconnectSession](/docs/embedded/module-api/disconnect-session/)
+- [Compare all send methods](/docs/embedded/setup/#which-sends-wait-for-a-reconnecting-client)

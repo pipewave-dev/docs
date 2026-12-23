@@ -1,36 +1,135 @@
 ---
 title: "SendToUser"
-description: SendToUser delivers a message to every active session of a specific user, automatically routing across containers so all of that user's open tabs and devices receive it.
+description: SendToUser delivers a message to every session of one user on every instance, keeps it for sessions that are reconnecting, and can fall back to a push notification.
 ---
 
-`SendToUser` sends to every active session belonging to a single user, whether those
-sessions are held by the local container or another one behind the load balancer. If a
-session is temporarily disconnected but still inside its reconnect window, the message
-can be buffered for delivery once it resumes.
+`SendToUser` sends one message to all sessions of a user: every tab and device, on whichever
+instance holds them. It is the method to reach for by default. You can ask for a push
+notification in case the user has no session.
 
-```go
-aErr := h.i.Services().SendToUser(ctx, userID, msgType, payload)
+## Signature
+
+```go title="Signature"
+SendToUser(ctx context.Context, userID string, msgType string, payload []byte, opts ...wsSv.SendOpt) aerror.AError
 ```
 
-Here's how it works:
+## Parameters
 
-1. Pipewave looks up the user's session records.
-2. If a session is currently held by the local container, it is delivered directly.
-3. If a session is held by another container, the send is routed to that container.
-4. If an authenticated session is temporarily disconnected but still inside its reconnect window, the message can be buffered for later drain on reconnect.
-5. All eligible devices and tabs of that user receive the message.
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database lookup, publishing and the push request |
+| `userID` | `string` | The ID returned by your [InspectToken](/docs/embedded/inspect-token/) |
+| `msgType` | `string` | Message type the client listens for, 1 to 255 bytes |
+| `payload` | `[]byte` | Content of the message. **Must not be nil**, use `[]byte{}` for an empty one |
+| `opts` | `...wsSv.SendOpt` | Optional. [`wsSv.WithPush`](#push-notifications) is the only option |
 
-> Buffered delivery is bounded by TTL and scoped to reconnect recovery. It is not an offline durable queue.
+## Returns
 
-```go
-import "github.com/vmihailenco/msgpack/v5"
+| Result | Meaning |
+|---|---|
+| `nil` | The message was accepted. It does not say that anyone received it, and is also returned when the user has no session |
+| `ErrUnexpectedDatabase` | The user's sessions could not be read. Nothing was sent to a client |
 
-data, _ := msgpack.Marshal(NotificationPayload{
-    Title: "Order Shipped",
-    Body:  "Your order #1234 has been shipped",
-})
+A failure to reach another instance is logged, not returned. A nil `payload` panics when the
+user has a session on another instance.
 
-aErr := h.i.Services().SendToUser(ctx, "user_123", "ORDER_UPDATE", data)
+## Behaviour
+
+| Session state | What happens |
+|---|---|
+| Connected, this instance | Written to the connection |
+| Connected, another instance | Published to that instance, which delivers it |
+| Reconnecting (`temp_disconnected`) | Stored, then replayed in order when the client returns within the [reconnect window](/docs/embedded/configuration/#active_connection) |
+| Moving off a stopping instance (`transferring`) | Skipped. [SendToSession](/docs/embedded/module-api/send-to-session/) does keep messages in this state |
+| No session | Dropped. With `WithPush`, a notification is sent instead |
+
+A replayed message can arrive twice, so give messages an ID if repeating them would matter.
+
+## Example
+
+```go title="orders.go"
+package app
+
+import (
+    "context"
+    "encoding/json"
+    "fmt"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+type OrderUpdate struct {
+    OrderID string `json:"order_id"`
+    Status  string `json:"status"`
+}
+
+func NotifyOrder(ctx context.Context, pw pipewave.ModuleDelivery, userID string, update OrderUpdate) error {
+    payload, err := json.Marshal(update)
+    if err != nil {
+        return err
+    }
+    if aErr := pw.Services().SendToUser(ctx, userID, "ORDER_UPDATE", payload); aErr != nil {
+        return fmt.Errorf("notify order %s: %w", update.OrderID, aErr)
+    }
+    return nil
+}
 ```
 
-> **Live example:** [`go-embedded-example/02-hooks-demo`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo) is the runnable demo covering this API.
+## Push notifications
+
+With `WithPush`, Pipewave also checks whether the user has any session. If not, it sends a
+notification to all of their [registered devices](/docs/embedded/module-api/register-device/):
+
+```go title="orders_push.go"
+package app
+
+import (
+    "context"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    "github.com/pipewave-dev/go-pkg/core/service/push"
+    wsSv "github.com/pipewave-dev/go-pkg/core/service/websocket"
+)
+
+func NotifyShipped(ctx context.Context, pw pipewave.ModuleDelivery, userID, orderID string, payload []byte) error {
+    aErr := pw.Services().SendToUser(ctx, userID, "ORDER_UPDATE", payload,
+        wsSv.WithPush(push.PushOption{
+            Title: "Your order is on its way",
+            Body:  "Order " + orderID + " has shipped",
+            Data:  map[string]string{"order_id": orderID},
+        }))
+    if aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+| `PushOption` field | Type | Description |
+|---|---|---|
+| `Title` | `string` | Notification title |
+| `Body` | `string` | Notification text |
+| `Data` | `map[string]string` | Extra values for your app or service worker. Firebase accepts strings only |
+
+- `payload` is not part of the notification. Put what the app needs into `Data`.
+- A user counts as present until `HEARTBEAT_CUTOFF` (60 seconds by default) after their last
+  heartbeat. Someone who closed the app a few seconds ago therefore gets **no** push. The message
+  is stored for their return and dropped if they stay away.
+- The request to Firebase happens inside this call, so an offline recipient makes it slower.
+- Push problems never fail the send. They are logged. Devices that Firebase reports as
+  unregistered are deleted.
+- With `PUSH.ENABLED: false` the option is ignored and a warning is logged.
+
+Setup and the browser side are in [Push notifications](/docs/guides/push-notifications/).
+
+## Notes
+
+With the DynamoDB repository, only sessions on the calling instance are reached. See
+[known limits](/docs/embedded/configuration/#dynamodb).
+
+## Related
+
+- [SendToUsers](/docs/embedded/module-api/send-to-users/): several users, without storing
+- [SendToUserWithAck](/docs/embedded/module-api/send-to-user-with-ack/): wait for a confirmation
+- [Compare all send methods](/docs/embedded/setup/#which-sends-wait-for-a-reconnecting-client)
+- [Hooks example](/docs/examples/hooks/)

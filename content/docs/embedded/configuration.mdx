@@ -1,318 +1,539 @@
 ---
-title: Embedded configuration reference
-description: Full reference for every configuration group Pipewave reads through its ConfigStore, including database, pubsub, worker pool, and info sections, loadable from YAML or a Go struct.
+title: "Configuration"
+description: Every configuration key of embedded Pipewave with its Go field, type, default and validation rule, plus YAML loading, secrets, schema migrations and storage limits.
 ---
 
-Pipewave reads its configuration from a `ConfigStore`, built via `ConfigFromYAML` or
-`ConfigFromStruct`, and this page lists every config group in `types.EnvType` — the
-key names, types, defaults, and validation rules that panic at boot when violated.
+Pipewave reads its settings once, when you create the configuration store. Only four things
+are needed to start: `INFO.ENV`, `ANONYMOUS_INSTANCE.SECRET`, a PostgreSQL connection and a
+Valkey address. Every other key has a default that works for a first deployment.
 
-> Package: [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg)
+The [standalone server](/docs/server/configuration/) reads the same keys, plus a `SERVER`
+block of its own.
 
 ## Loading configuration
 
-The package exposes two helpers, both returning a `ConfigStore` you pass to `New()`:
+<Tabs items={['Go struct', 'YAML files']}>
+<Tab value="Go struct">
 
-```go
-// From YAML files
-pw := pipewave.New(pipewave.PipewaveConfig{
-    ConfigStore: pipewave.ConfigFromYAML([]string{"config.yaml", "config.local.yaml"}),
-    // ...factories
-})
+Use this when settings come from environment variables or a secret manager. Omitted blocks and
+fields get their defaults.
 
-// From a Go struct
-pw := pipewave.New(pipewave.PipewaveConfig{
-    ConfigStore: pipewave.ConfigFromStruct(pwTypes.EnvType{ /* ... */ }),
-    // ...factories
-})
+```go title="config.go"
+package app
+
+import (
+    "os"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+func LoadConfig() pipewave.ConfigStore {
+    return pipewave.ConfigFromStruct(pwTypes.EnvType{
+        Info:              &pwTypes.InfoT{Env: os.Getenv("APP_ENV"), PodName: os.Getenv("HOSTNAME")},
+        AutoMigration:     true,
+        AnonymousInstance: &pwTypes.AnonymousInstanceT{Secret: os.Getenv("PIPEWAVE_ANON_SECRET")},
+        PingChecker:       &pwTypes.PingCheckerT{PingIdleAfter: 30 * time.Second},
+        Valkey: &pwTypes.ValkeyT{
+            PrimaryAddress: os.Getenv("VALKEY_ADDRESS"),
+            Password:       os.Getenv("VALKEY_PASSWORD"),
+        },
+        Postgres: &pwTypes.PostgresT{
+            Host:     os.Getenv("POSTGRES_HOST"),
+            Port:     5432,
+            DBName:   "pipewave",
+            User:     "pipewave",
+            Password: os.Getenv("POSTGRES_PASSWORD"),
+            SSLMode:  "require",
+        },
+    })
+}
 ```
 
-`ConfigFromYAML` loads files **in order, and later files override earlier ones** — the usual `base.yaml` + `env-specific.yaml` layering. Every listed file is required; a missing one panics. Values can additionally be overridden by environment variables using the `APP` prefix.
+</Tab>
+<Tab value="YAML files">
 
-Both helpers apply defaults and then validate. **Validation failures panic at boot** — see [Validation rules](#validation-rules).
+```go title="config.go"
+package app
 
-## `INFO`
+import pipewave "github.com/pipewave-dev/go-pkg"
 
-Container identity, used for targeted routing, reconnect handoff, and cross-container ACK resolution.
+func LoadConfig() pipewave.ConfigStore {
+    // Later files override earlier ones, key by key.
+    return pipewave.ConfigFromYAML([]string{"config/base.yaml", "config/production.yaml"})
+}
+```
 
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `ENV` | string | — | **Required.** Panics if empty. Free-form; no fixed allow-list |
-| `POD_NAME` | string | — | Informational only |
-| `CONTAINER_ID` | string | auto-generated | Unique instance identity. Auto-generated when omitted, so you rarely need to set it |
+- Every listed file must exist. A missing file panics.
+- **Use paths relative to the working directory.** A leading `/` is dropped, so
+  `/etc/pipewave.yaml` is looked up as `etc/pipewave.yaml` and fails.
+- `${VARIABLE}` is not expanded.
+- Unknown keys are ignored without a warning, so check the spelling when a setting seems to
+  have no effect.
 
-```yaml
+</Tab>
+</Tabs>
+
+Both functions apply the defaults, then validate. **An invalid value panics at startup** with a
+message that names the setting. Zero counts as "not set": you cannot set a limit to `0` to
+switch it off, except where the table says so.
+
+### Environment variables
+
+Pipewave does not read its settings from environment variables. The YAML loader contains an
+override mechanism with the prefix `APP`, but names in the expected form, such as
+`APP_INFO__ENV`, have no effect in this version. To configure from the environment, read the
+variables in your own code and use `ConfigFromStruct`, as in the example above. To keep YAML,
+put the values that differ in a second file.
+
+### Notation
+
+Durations are Go duration strings in YAML (`"60s"`, `"2m"`) and `time.Duration` in Go. The
+**Go field** column gives the name inside the struct for that block. For example,
+`ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` is `EnvType.ActiveConnection.HeartbeatCutoff`.
+
+## Minimal YAML
+
+```yaml title="config.yaml"
 INFO:
   ENV: "production"
-  POD_NAME: "api-pod-7"
-  CONTAINER_ID: "api-1"
-```
-
-## `ANONYMOUS_INSTANCE`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `SECRET` | string | — | **Required. Panics at boot if empty.** |
-
-This is the HMAC secret used to sign and verify server-issued anonymous instance IDs. It **must be identical across all replicas**: an anonymous session minted on one replica has to verify on whichever replica handles the next request. Give it the same treatment as any other production secret.
-
-## `AUTO_MIGRATION`
-
-A root-level boolean. See [Auto migration](#auto-migration) below.
-
-## `ACTIVE_CONNECTION`
-
-Controls connection retention and reconnect buffering.
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `HEARTBEAT_CUTOFF` | duration | `60s` | A connection whose last heartbeat is older than this is treated as dead |
-| `PENDING_MSG_TTL` | duration | `2 × HEARTBEAT_CUTOFF` | How long messages are buffered for a reconnecting session |
-
-Must satisfy `PENDING_MSG_TTL >= HEARTBEAT_CUTOFF`.
-
-## `PING_CHECKER`
-
-Server-driven liveness detection, complementing the client heartbeat.
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `PING_IDLE_AFTER` | duration | `20s` | Send a ping once a connection has been idle this long |
-| `PONG_TIMEOUT` | duration | `3s` | Close the connection if no pong arrives in this window |
-
-```yaml
-PING_CHECKER:
-  PING_IDLE_AFTER: "20s"
-  PONG_TIMEOUT: "3s"
-```
-
-## `RATE_LIMITER`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `USER_RATE` | int | `30` | Messages/sec per authenticated user |
-| `USER_BURST` | int | `60` | Burst allowance; must be `>= USER_RATE` |
-| `ANONYMOUS_RATE` | int | `5` | Messages/sec per anonymous connection |
-| `ANONYMOUS_BURST` | int | `10` | Must be `>= ANONYMOUS_RATE` |
-| `CONTROL_FRAME_RATE` | int | `5` | Ping frames/sec, per connection |
-| `CONTROL_FRAME_BURST` | int | `10` | Must be `>= CONTROL_FRAME_RATE` |
-| `ISSUE_TOKEN_IP_RATE` | int | `5` | `POST /issue-tmp-token` per second, per client IP |
-| `ISSUE_TOKEN_IP_BURST` | int | `20` | Must be `>= ISSUE_TOKEN_IP_RATE` |
-
-The last four exist for specific abuse paths, which is worth understanding before tuning them down:
-
-- **Control frames** are limited at the transport layer, independently of the application-level user/anonymous limiter. Without this, a client could flood pings and get the server to flood pongs back.
-- **Issue-token per IP** bounds how fast an attacker can churn through fresh anonymous sessions, since `/issue-tmp-token` is the sole mint point for anonymous instance IDs.
-
-## `WORKER_POOL`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `BUFFER` | int | `64` | Job queue capacity |
-| `UPPER_THRESHOLD` | int | `48` | Scale-up trigger; must be `> LOWER_THRESHOLD` |
-| `LOWER_THRESHOLD` | int | `16` | Scale-down trigger; must be `>= 0` |
-
-## `EXTRACT_HEADER`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `TRACE_ID_HEADER` | string | — | Header to read an inbound trace ID from |
-| `IP_HEADER` | string | — | Header to read the real client IP from, e.g. `X-Forwarded-For` behind a proxy |
-
-Set `IP_HEADER` when running behind a load balancer — the issue-token IP rate limiter depends on resolving the true client IP.
-
-## `CORS`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `ENABLED` | bool | `false` | |
-| `EXACTLY_ORIGINS` | []string | — | Exact-match allowed origins |
-| `REGEX_ORIGINS` | []string | — | Regex-matched allowed origins |
-
-> Enabling CORS with **both** origin lists empty panics at boot. Regex patterns are compiled during validation, so an invalid pattern also fails fast.
-
-## `OTEL`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `ENABLED` | bool | `false` | Validation below applies only when `true` |
-| `LOG_LEVEL` | int | `0` | Debug `-4`, Info `0`, Warn `4`, Error `8` |
-| `AUTO_INSTRUMENTATION` | bool | `false` | |
-| `EXPORTER_TYPE` | string | `discard` | One of `discard`, `stdout`, `file`, `otlp-grpc`, `otlp-http`. Any other value panics |
-| `FILE_PATH` | string | — | **Required when** `EXPORTER_TYPE: file` |
-| `COLLECTOR_ENDPOINT` | string | — | **Required when** `EXPORTER_TYPE` is `otlp-grpc` or `otlp-http` |
-| `COLLECTOR_INSECURE` | bool | `false` | Disable transport security to the collector |
-
-Note that `LOG_LEVEL` is a numeric slog level, not a string — `LOG_LEVEL: 4` for warn, not `LOG_LEVEL: "warn"`.
-
-## `VALKEY`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `PRIMARY_ADDRESS` | string | — | `host:port` |
-| `REPLICA_ADDRESS` | string | — | Optional read replica |
-| `PASSWORD` | string | — | |
-| `DB_INDEX` | int | `0` | |
-
-## `POSTGRES`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `CREATE_TABLES` | bool | `false` | |
-| `HOST` | string | — | |
-| `PORT` | int | — | |
-| `DB_NAME` | string | — | |
-| `USER` | string | — | |
-| `PASSWORD` | string | — | |
-| `SSL_MODE` | string | — | `disable` or `require` |
-| `MAX_CONNS` | int32 | — | Pool maximum |
-| `MIN_CONNS` | int32 | — | Pool minimum |
-
-## `DYNAMODB`
-
-An alternative to `POSTGRES`. Supply the matching `RepositoryFactory`.
-
-| Key | Type | Notes |
-|---|---|---|
-| `CREATE_TABLES` | bool | Create tables on startup |
-| `REGION` | string | AWS region |
-| `ENDPOINT` | string? | Override for local DynamoDB |
-| `ROLE` | string? | Role to assume |
-| `PROFILE` | string? | Shared-credentials profile |
-| `STATIC_ACCESS_KEY` | string? | Prefer roles or profiles in production |
-| `STATIC_SECRET_KEY` | string? | |
-| `TABLES` | block | Table names, below |
-
-`DYNAMODB.TABLES` keys: `ACTIVE_CONNECTION`, `PENDING_MESSAGE`, `FCM_DEVICE`, `GROUP`, `USER`, `USER_GROUP`, `NOTI_CONTENT`, `G_NOTI`, `U_NOTI`, `NOTI_TIME_BUCKET`.
-
-The two that matter for core Pipewave operation are `ACTIVE_CONNECTION` and `PENDING_MESSAGE`; the rest belong to the notification feature set.
-
-## Validation rules
-
-Configuration is validated at boot, and **failures panic** rather than degrade. The full list:
-
-| Rule | Panic when |
-|---|---|
-| `INFO.ENV` | empty |
-| `ANONYMOUS_INSTANCE.SECRET` | empty |
-| `CORS` | `ENABLED: true` with both origin lists empty, or an uncompilable regex |
-| `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` | `<= 0` |
-| `ACTIVE_CONNECTION.PENDING_MSG_TTL` | `< HEARTBEAT_CUTOFF` |
-| `PING_CHECKER.PING_IDLE_AFTER` | `<= 0` |
-| `PING_CHECKER.PONG_TIMEOUT` | `<= 0` |
-| `RATE_LIMITER.*_RATE` | any rate `<= 0` |
-| `RATE_LIMITER.*_BURST` | any burst `<` its matching rate |
-| `WORKER_POOL.BUFFER` | `<= 0` |
-| `WORKER_POOL.UPPER_THRESHOLD` | `<= 0`, or `<= LOWER_THRESHOLD` |
-| `WORKER_POOL.LOWER_THRESHOLD` | `< 0` |
-| `OTEL.EXPORTER_TYPE` | not in the allowed list (when `ENABLED`) |
-| `OTEL.FILE_PATH` | empty with `EXPORTER_TYPE: file` |
-| `OTEL.COLLECTOR_ENDPOINT` | empty with `EXPORTER_TYPE: otlp-grpc` or `otlp-http` |
-
-> The `PENDING_MSG_TTL` panic message reads "must be greater than heartbeat cutoff", but the code checks `< HEARTBEAT_CUTOFF` — equal values are accepted. The rule is `>=`.
-
-Blocks you omit entirely are allocated as zero values and then defaulted, so leaving out `WORKER_POOL` is fine. Omitting `ANONYMOUS_INSTANCE` is not — it has no default.
-
-## Complete YAML example
-
-Minimal but valid, with defaults shown as comments:
-
-```yaml
-INFO:
-  ENV: "production" # required
-  POD_NAME: "pipewave-1" # optional, informational
-  # CONTAINER_ID: auto-generated when omitted
 
 AUTO_MIGRATION: true
 
 ANONYMOUS_INSTANCE:
-  SECRET: "change-me" # required; identical across all replicas
-
-ACTIVE_CONNECTION:
-  HEARTBEAT_CUTOFF: "60s" # default 60s
-  PENDING_MSG_TTL: "120s" # default 2x cutoff; must be >= cutoff
-
-PING_CHECKER:
-  PING_IDLE_AFTER: "20s" # default 20s
-  PONG_TIMEOUT: "3s" # default 3s
-
-RATE_LIMITER:
-  USER_RATE: 30 # default 30
-  USER_BURST: 60 # default 60
-  ANONYMOUS_RATE: 5 # default 5
-  ANONYMOUS_BURST: 10 # default 10
-  CONTROL_FRAME_RATE: 5 # default 5
-  CONTROL_FRAME_BURST: 10 # default 10
-  ISSUE_TOKEN_IP_RATE: 5 # default 5
-  ISSUE_TOKEN_IP_BURST: 20 # default 20
-
-WORKER_POOL:
-  BUFFER: 64 # default 64
-  UPPER_THRESHOLD: 48 # default 48
-  LOWER_THRESHOLD: 16 # default 16
-
-EXTRACT_HEADER:
-  TRACE_ID_HEADER: "X-Trace-ID"
-  IP_HEADER: "X-Forwarded-For"
-
-CORS:
-  ENABLED: true
-  EXACTLY_ORIGINS:
-    - "https://app.example.com"
-
-OTEL:
-  ENABLED: false
-  LOG_LEVEL: 0 # Debug -4, Info 0, Warn 4, Error 8
-  EXPORTER_TYPE: "discard" # discard | stdout | file | otlp-grpc | otlp-http
+  SECRET: "a long random string"
 
 VALKEY:
   PRIMARY_ADDRESS: "localhost:6379"
 
 POSTGRES:
-  CREATE_TABLES: true
   HOST: "localhost"
   PORT: 5432
   DB_NAME: "pipewave"
   USER: "pipewave"
   PASSWORD: "pipewave"
   SSL_MODE: "disable"
-  MAX_CONNS: 15
-  MIN_CONNS: 1
 ```
 
-## Auto migration
+## `INFO`
 
-`AUTO_MIGRATION` gates what happens to your schema during adapter construction — that is, before `New()` returns:
+Go: `Info *types.InfoT`
 
-| Value | Startup behaviour |
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `ENV` | `Env` | string | none | **Required.** Any text. It is part of the prefix of every Valkey key and channel, so all instances of one deployment need the same value, and two deployments that share a Valkey need different ones |
+| `POD_NAME` | `PodName` | string | `""` | Shown in log messages only |
+| `CONTAINER_ID` | `ContainerID` | string | generated from the IP address and 8 random characters | Identifies this instance when messages are routed. Must be unique per running instance, so leave it empty unless you have a reason |
+
+## `AUTO_MIGRATION`
+
+Go: `AutoMigration bool`. Default `false`.
+
+| Value | What `pipewave.New` does |
 |---|---|
-| `true` | migrations run automatically |
-| `false` | the schema is **verified** instead. Startup fails if the database is behind the binary, rather than silently running against a stale schema |
+| `true` | Creates the schema or applies pending migrations, then starts |
+| `false` | Only checks the schema. Panics when it is missing, older or newer than this version expects |
 
-Note that `false` does not mean "do nothing" — it means "check, and refuse to start if wrong".
+See [Schema migrations](#schema-migrations) for how to run them when this is `false`.
 
-Migration is also available as an explicit call: [`RunMigration()`](/docs/embedded/module-api/run-migration/) always migrates regardless of this flag, which is how `pipewave-server` makes migration a deliberate, logged boot step. Migration is idempotent and takes a row lock on its version record, so it is safe to call from several replicas at once.
+## `ANONYMOUS_INSTANCE`
 
-This matters for both PostgreSQL and DynamoDB.
+Go: `AnonymousInstance *types.AnonymousInstanceT`
 
-## Persistence model
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `SECRET` | `Secret` | string | none | **Required**, even if you never accept anonymous users. Signs the IDs given to anonymous clients. Must be the same on every instance. Changing it gives connected anonymous clients a new ID on their next connection |
 
-### PostgreSQL
+## `ACTIVE_CONNECTION`
 
-The `active_connections` table carries runtime metadata:
+Go: `ActiveConnection *types.ActiveConnectionT`
 
-- `instance_id` replaces `session_id`
-- `connection_type` records WebSocket vs long polling
-- `status` tracks lifecycle state
-- `connected_at` records session start time
-- `holder_id` is central to targeted routing
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `HEARTBEAT_CUTOFF` | `HeartbeatCutoff` | duration | `60s` | Must be greater than 0. A session whose last heartbeat is older than this counts as offline: presence is false and sends no longer reach or store for it. Client SDKs send a heartbeat every 30 seconds, so keep it well above that |
+| `PENDING_MSG_TTL` | `PendingMsgTTL` | duration | 2 × `HEARTBEAT_CUTOFF` | Must be at least `HEARTBEAT_CUTOFF`. Age after which [CleanUp](/docs/embedded/module-api/clean-up/) may delete a stored message. It does not extend the time a client has to reconnect |
+| `MAX_CONNECTIONS` | `MaxConnections` | int64 | `0` (no limit) | Must not be negative. WebSocket connections this instance accepts. Above the limit a new connection is closed right after the upgrade. Long-polling sessions are not counted. Set it below the file descriptor limit of the process |
 
-A `pending_messages` table backs reconnect buffering.
+The reconnect window follows from `HEARTBEAT_CUTOFF`. New messages are stored for a
+disconnected session until the cutoff after its last heartbeat. Messages already stored are
+replayed if the client returns within `HEARTBEAT_CUTOFF` plus one minute after it dropped.
+[Reconnect and replay](/docs/architecture/reconnect-replay/) explains the sequence.
 
-### DynamoDB
+## `PING_CHECKER`
 
-The active-connection sort key uses `InstanceID`, and a separate pending-message table is part of the runtime model. Buffered reconnect delivery is not just an in-memory concern.
+Go: `PingChecker *types.PingCheckerT`. The server pings quiet WebSocket connections to find
+the ones that are gone. It checks every 10 seconds.
 
-## Logging and observability
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `PING_IDLE_AFTER` | `PingIdleAfter` | duration | `20s` | Must be greater than 0. Ping a connection after this long without incoming data |
+| `PONG_TIMEOUT` | `PongTimeout` | duration | `3s` | Must be greater than 0. Close the connection if it has not answered by the first check after this time |
 
-`OTEL.LOG_LEVEL` lets you reduce noisy lifecycle logs in production while still keeping transport and routing visibility when needed. Pipewave also provides `OnReadError` and `OnWriteError` hooks on `types.Fns` for transport-level diagnostics — see [Lifecycle and error hooks](/docs/embedded/lifecycle-hooks/).
+## `RATE_LIMITER`
+
+Go: `RateLimiter *types.RateLimiterT`. Rates are per second. Each rate must be greater than 0
+and each burst at least as large as its rate. Counters live in memory, so every instance counts
+on its own.
+
+| Key | Go field | Default | Applies to |
+|---|---|---|---|
+| `USER_RATE`, `USER_BURST` | `UserRate`, `UserBurst` | `30`, `60` | Client messages per **user**, shared by all their sessions on this instance. Heartbeats and acknowledgements count too |
+| `ANONYMOUS_RATE`, `ANONYMOUS_BURST` | `AnonymousRate`, `AnonymousBurst` | `5`, `10` | Client messages per anonymous session |
+| `CONTROL_FRAME_RATE`, `CONTROL_FRAME_BURST` | `ControlFrameRate`, `ControlFrameBurst` | `5`, `10` | WebSocket ping frames per connection. Extra pings are not answered |
+| `ISSUE_TOKEN_IP_RATE`, `ISSUE_TOKEN_IP_BURST` | `IssueTokenIPRate`, `IssueTokenIPBurst` | `5`, `20` | `POST /issue-tmp-token` per client IP. Answered with `429` |
+| `DEVICE_IP_RATE`, `DEVICE_IP_BURST` | `DeviceIPRate`, `DeviceIPBurst` | `2`, `10` | The [device endpoints](/docs/embedded/setup/#add-the-device-endpoints) per client IP. In a Go app these take effect only through the values you pass to `NewDeviceMux` |
+
+All are integers. A client that exceeds the message limit gets a response with the error
+`Rate limit exceeded.` and `HandleMessage` is not called.
+
+The per-IP limits need the real client address. Behind a proxy, set
+[`EXTRACT_HEADER.IP_HEADER`](#extract_header), otherwise all users share the proxy's limit.
+
+## `WORKER_POOL`
+
+Go: `WorkerPool *types.WorkerPoolT`. Workers run your `HandleMessage` for WebSocket clients
+and Pipewave's own background work.
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `WORKERS` | `Workers` | int | `0`: the larger of 8 and `GOMAXPROCS` | Must not be negative. Number of messages handled at the same time. Raise it when your handler waits on databases or other services |
+| `BUFFER` | `Buffer` | int | `4096` | Must be greater than 0. Jobs that can wait for a worker. Use at least 4: below that the instance never becomes healthy |
+| `UPPER_THRESHOLD` | `UpperThreshold` | int | 3/4 of `BUFFER` (`3072`) | Must be greater than `LOWER_THRESHOLD`. With more jobs waiting than this, the instance reports unhealthy and takes no new WebSocket connections |
+| `LOWER_THRESHOLD` | `LowerThreshold` | int | 1/4 of `BUFFER` (`1024`) | Must not be negative. The instance is healthy again when fewer jobs than this are waiting |
+
+The thresholds only control [health](/docs/embedded/module-api/is-healthy/). They do not add or
+remove workers.
+
+## `EXTRACT_HEADER`
+
+Go: `ExtractHeader *types.ExtractHeaderT`
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `TRACE_ID_HEADER` | `TraceIDHeader` | string | `""` | Header to read the trace ID from, and to return it in. A missing ID is generated |
+| `IP_HEADER` | `IpHeader` | string | `""`: use the connection's address | Header with the client IP, for example `X-Forwarded-For`. The first value is used, so your proxy must overwrite the header instead of appending to what the client sent |
+
+## `CORS`
+
+Go: `Cors *types.CorsT`. Needed whenever the page is served from another origin than Pipewave,
+because the SDK calls `/issue-tmp-token` with `fetch`.
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `ENABLED` | `Enabled` | bool | `false` | When true, at least one origin list must be set |
+| `EXACTLY_ORIGINS` | `ExactlyOrigins` | []string | empty | Origins compared as whole strings, for example `https://app.example.com`. A configured list is honoured even when `ENABLED` is false, so empty it to switch CORS off |
+| `REGEX_ORIGINS` | `RegexOrigins` | []string | empty | Go regular expressions. Each must match the entire origin. Used only when `ENABLED` is true. An invalid pattern panics |
+
+```yaml
+CORS:
+  ENABLED: true
+  EXACTLY_ORIGINS:
+    - "https://app.example.com"
+  REGEX_ORIGINS:
+    - 'https://[a-z0-9-]+\.preview\.example\.com'
+```
+
+The WebSocket upgrade itself does not check the `Origin` header. Access is controlled by the
+connection token.
+
+## `OTEL`
+
+Go: `Otel *types.OtelT`. Exports OpenTelemetry traces. For Prometheus see
+[`METRICS`](#metrics).
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `ENABLED` | `Enabled` | bool | `false` | Off means spans are discarded. See [the note for applications with their own OpenTelemetry setup](/docs/embedded/setup/#if-your-application-already-uses-opentelemetry) |
+| `EXPORTER_TYPE` | `ExporterType` | string | `discard` | `discard`, `stdout`, `otlp-grpc` or `otlp-http`. The value `file` is accepted by validation but currently panics at startup |
+| `COLLECTOR_ENDPOINT` | `CollectorEndpoint` | string | `""` | Required for `otlp-grpc` and `otlp-http`, as `host:port` |
+| `COLLECTOR_INSECURE` | `CollectorInsecure` | bool | `false` | Connect to the collector without TLS |
+| `LOG_LEVEL` | `LogLevel` | int | `0` | Level at which Pipewave **writes** its per-operation log lines: `-4` debug, `0` info, `4` warn, `8` error. Applies whether or not `ENABLED` is set. Set `-4` to hide these lines from a logger that shows info and above |
+| `FILE_PATH` | `FilePath` | string | `""` | Required for `file` |
+| `AUTO_INSTRUMENTATION` | `AutoInstrumentation` | bool | `false` | No effect |
+
+## `METRICS`
+
+Go: `Metrics *types.MetricsT`. Prometheus metrics on a separate port. In a Go app you also have
+to [start the listener](/docs/embedded/setup/#serve-metrics).
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `ENABLED` | `Enabled` | bool | `false` | |
+| `PORT` | `Port` | int | `9090` | 1 to 65535. Listens on all interfaces without authentication, so do not expose it publicly |
+| `PATH` | `Path` | string | `/metrics` | Must start with `/` |
+| `MSG_TYPE_ALLOWLIST` | `MsgTypeAllowlist` | []string | empty | Message types that get their own `msg_type` label. All others are counted as `other`, because clients choose the type and could create any number of labels. Each entry is 1 to 32 printable ASCII characters |
+
+```yaml
+METRICS:
+  ENABLED: true
+  MSG_TYPE_ALLOWLIST: ["CHAT_SEND_MSG", "CHAT_TYPING"]
+```
+
+[Observability](/docs/guides/observability/) lists the metrics and suggests alerts.
+
+## `VALKEY`
+
+Go: `Valkey *types.ValkeyT`. Nothing is validated in advance: a wrong address panics when
+`pipewave.New` connects. TLS, user names and cluster mode are not supported.
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `PRIMARY_ADDRESS` | `PrimaryAddress` | string | none | **Required**, as `host:port` |
+| `REPLICA_ADDRESS` | `ReplicaAddress` | string | `""` | Optional address for cache reads. Connection tokens, queues and messages between instances always use the primary. Most deployments leave it empty |
+| `PASSWORD` | `Password` | string | `""` | |
+| `DB_INDEX` | `DatabaseIdx` | int | `0` | |
+
+## `POSTGRES`
+
+Go: `Postgres *types.PostgresT`. Not validated in advance either. `pipewave.New` waits up to 30
+seconds for the database, then panics.
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `HOST` | `Host` | string | none | **Required** |
+| `PORT` | `Port` | int | none | **Required** |
+| `DB_NAME` | `DBName` | string | none | **Required.** The database must exist |
+| `USER` | `User` | string | none | **Required** |
+| `PASSWORD` | `Password` | string | none | Avoid spaces, quotes and backslashes: the value is placed into a connection string without escaping |
+| `SSL_MODE` | `SSLMode` | string | `""`: same as `prefer` | A PostgreSQL `sslmode`, for example `disable`, `require` or `verify-full`. Set it explicitly in production |
+| `MAX_CONNS` | `MaxConns` | int32 | `0`: the larger of 4 and the number of CPUs | Largest size of the connection pool |
+| `MIN_CONNS` | `MinConns` | int32 | `0` | Connections kept open when idle |
+| `CREATE_TABLES` | `CreateTables` | bool | `false` | No effect. Use [`AUTO_MIGRATION`](#auto_migration) |
+
+Pipewave creates the tables `users`, `active_connections`, `pending_messages`, `devices` and
+`schema_version` in the default schema of that user.
+
+## `PUSH`
+
+Go: `Push *types.PushT`. Push notifications through Firebase Cloud Messaging, for users who have
+no session. The [push guide](/docs/guides/push-notifications/) covers the whole flow.
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `ENABLED` | `Enabled` | bool | `false` | When false, push options on a send are ignored and logged |
+| `PROVIDER` | `Provider` | string | `fcm` | Only `fcm` |
+| `FCM.SERVICE_ACCOUNT_JSON` | `FCM.ServiceAccountJSON` | string | `""` | Required when enabled. The **path** of the service account file, not its content |
+| `STALE_AFTER` | `StaleAfter` | duration | `720h` | [CleanUp](/docs/embedded/module-api/clean-up/) removes devices that have not registered again for this long |
+
+```yaml
+PUSH:
+  ENABLED: true
+  FCM:
+    SERVICE_ACCOUNT_JSON: "secrets/firebase-service-account.json"
+```
+
+An unreadable credential file does not stop `pipewave.New`. Call
+[`VerifyPushEnabled`](/docs/embedded/setup/#check-the-push-credentials-at-startup) at startup to
+find out.
+
+## `DYNAMODB`
+
+Go: `DynamoDB *types.DynamoConfigT`. Read only when you pass `dynamodb.DynamoRepo` as
+`RepositoryFactory`.
+
+<Callout type="warn" title="Use PostgreSQL for now">
+
+The DynamoDB repository does not find a user's active sessions in this version. As a result:
+
+- `CheckOnline`, `CheckOnlineMultiple`, `GetUserSessions` and `TotalActiveConnection` report
+  no sessions, even for connected users.
+- `SendToUser`, `SendToUsers`, `SendToUserWithAck` and `DisconnectUser` only reach sessions on
+  the instance that runs the call. `SendToUser` does not store messages for reconnecting
+  clients.
+- `WithPush` sends a notification on every call, also to users who are connected.
+- Anonymous clients cannot connect.
+
+`SendToSession` and the broadcasts are not affected by the first point.
+
+</Callout>
+
+| Key | Go field | Type | Default | Rules and effect |
+|---|---|---|---|---|
+| `REGION` | `Region` | string | none | AWS region |
+| `ENDPOINT` | `Endpoint` | *string | nil | Another endpoint, for example a local DynamoDB |
+| `ROLE` | `Role` | *string | nil | ARN of a role to assume |
+| `STATIC_ACCESS_KEY`, `STATIC_SECRET_KEY` | `StaticAccessKey`, `StaticSecretKey` | *string | nil | For local development. Otherwise the default AWS credential chain is used |
+| `PROFILE` | `Profile` | *string | nil | No effect. Set the `AWS_PROFILE` environment variable instead |
+| `CREATE_TABLES` | `CreateTables` | bool | `false` | No effect. Use [`AUTO_MIGRATION`](#auto_migration) |
+| `TABLES.ACTIVE_CONNECTION` | `Tables.ActiveConnection` | string | none | Table name, needed at startup |
+| `TABLES.USER` | `Tables.User` | string | none | Table name, needed at startup |
+| `TABLES.PENDING_MESSAGE` | `Tables.PendingMessage` | string | none | Table name, needed at startup |
+| `TABLES.DEVICE` | `Tables.Device` | string | `devices` | Table name for push devices |
+
+## Schema migrations
+
+The current PostgreSQL schema version is **2**. Version 1 holds sessions and pending messages.
+Version 2 adds the `devices` table for push notifications.
+
+With `AUTO_MIGRATION: true` there is nothing to do. `pipewave.New` applies what is missing
+inside one transaction, and several instances can start at the same time. The exception is an empty
+database: start one instance first, because the others can panic with a `duplicate key` error. They
+start normally on the next try.
+
+With `AUTO_MIGRATION: false`, `pipewave.New` panics on an empty database and on an older schema:
+
+```text
+DI: postgres: migration has not been run yet: current version is 1, latest version is 2
+```
+
+`pw.RunMigration()` cannot help here, because you only get `pw` after `New` returns. Migrate
+before you start the new version, in one of these ways:
+
+<Tabs items={['Migration job', 'Your own SQL tooling']}>
+<Tab value="Migration job">
+
+Run a small program with the same configuration and `AutoMigration` switched on. Creating the
+instance performs the migration:
+
+```go title="cmd/migrate/main.go"
+package main
+
+import (
+    "log"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwPubsub "github.com/pipewave-dev/go-pkg/export/adapters/pubsub/valkey"
+    pwQueue "github.com/pipewave-dev/go-pkg/export/adapters/queue/valkey"
+    pwRepo "github.com/pipewave-dev/go-pkg/export/adapters/repo/postgresql"
+)
+
+func main() {
+    store := pipewave.ConfigFromYAML([]string{"config.yaml"})
+    store.Env().AutoMigration = true
+
+    pw := pipewave.New(pipewave.PipewaveConfig{
+        ConfigStore:       store,
+        RepositoryFactory: pwRepo.PostgresRepo,
+        QueueFactory:      pwQueue.QueueValkey,
+        PubsubFactory:     pwPubsub.PubsubValkey,
+    })
+    log.Println("schema is up to date")
+    pw.Shutdown()
+}
+```
+
+</Tab>
+<Tab value="Your own SQL tooling">
+
+Apply the files from
+[`provider/postgres/migrations`](https://github.com/pipewave-dev/go-pkg/tree/main/provider/postgres/migrations)
+in order, and record the version in the same transaction. To go from version 1 to 2, run
+`002_devices.sql` followed by:
+
+```sql
+UPDATE schema_version SET version = 2, updated_at = NOW() WHERE id = 1;
+```
+
+For an empty database, run both files and create the version record:
+
+```sql
+CREATE TABLE IF NOT EXISTS schema_version (
+  id SMALLINT PRIMARY KEY,
+  version INTEGER NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+INSERT INTO schema_version (id, version) VALUES (1, 2);
+```
+
+</Tab>
+</Tabs>
+
+An instance never starts against a schema that is newer than itself. After the migration, old
+instances that are already running continue to work, but one that restarts will not come up.
+Finish the rollout soon after migrating.
+
+## Complete example
+
+All keys that affect a PostgreSQL deployment, with their defaults:
+
+```yaml title="config.yaml"
+INFO:
+  ENV: "production"            # required
+  POD_NAME: ""
+  # CONTAINER_ID is generated when omitted
+
+AUTO_MIGRATION: false
+
+ANONYMOUS_INSTANCE:
+  SECRET: "a long random string" # required, same on every instance
+
+ACTIVE_CONNECTION:
+  HEARTBEAT_CUTOFF: "60s"
+  PENDING_MSG_TTL: "120s"      # 2 x HEARTBEAT_CUTOFF
+  MAX_CONNECTIONS: 0           # 0 = no limit
+
+PING_CHECKER:
+  PING_IDLE_AFTER: "20s"
+  PONG_TIMEOUT: "3s"
+
+RATE_LIMITER:
+  USER_RATE: 30
+  USER_BURST: 60
+  ANONYMOUS_RATE: 5
+  ANONYMOUS_BURST: 10
+  CONTROL_FRAME_RATE: 5
+  CONTROL_FRAME_BURST: 10
+  ISSUE_TOKEN_IP_RATE: 5
+  ISSUE_TOKEN_IP_BURST: 20
+  DEVICE_IP_RATE: 2
+  DEVICE_IP_BURST: 10
+
+WORKER_POOL:
+  WORKERS: 0                   # 0 = max(8, GOMAXPROCS)
+  BUFFER: 4096
+  UPPER_THRESHOLD: 3072        # 3/4 of BUFFER
+  LOWER_THRESHOLD: 1024        # 1/4 of BUFFER
+
+EXTRACT_HEADER:
+  TRACE_ID_HEADER: ""
+  IP_HEADER: ""
+
+CORS:
+  ENABLED: false
+  EXACTLY_ORIGINS: []
+  REGEX_ORIGINS: []
+
+OTEL:
+  ENABLED: false
+  EXPORTER_TYPE: "discard"
+  COLLECTOR_ENDPOINT: ""
+  COLLECTOR_INSECURE: false
+  LOG_LEVEL: 0
+
+METRICS:
+  ENABLED: false
+  PORT: 9090
+  PATH: "/metrics"
+  MSG_TYPE_ALLOWLIST: []
+
+PUSH:
+  ENABLED: false
+  PROVIDER: "fcm"
+  FCM:
+    SERVICE_ACCOUNT_JSON: ""
+  STALE_AFTER: "720h"
+
+VALKEY:
+  PRIMARY_ADDRESS: "localhost:6379" # required
+  REPLICA_ADDRESS: ""
+  PASSWORD: ""
+  DB_INDEX: 0
+
+POSTGRES:
+  HOST: "localhost"            # required
+  PORT: 5432                   # required
+  DB_NAME: "pipewave"          # required
+  USER: "pipewave"             # required
+  PASSWORD: "pipewave"
+  SSL_MODE: "disable"          # default is "prefer"
+  MAX_CONNS: 0                 # 0 = driver default
+  MIN_CONNS: 0
+```
+
+## Related
+
+- [Setup and wiring](/docs/embedded/setup/)
+- [RunMigration](/docs/embedded/module-api/run-migration/)
+- [CleanUp](/docs/embedded/module-api/clean-up/)
+- [Scaling](/docs/architecture/scaling/)

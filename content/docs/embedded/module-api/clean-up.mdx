@@ -1,20 +1,85 @@
 ---
 title: "CleanUp"
-description: CleanUp clears expired connection and pending-message state, intended for explicit maintenance flows or admin tooling rather than as a substitute for TTL configuration.
+description: CleanUp deletes expired session records, expired stored messages and push devices that have not been seen for a long time. Pipewave does not schedule it, so run it from a periodic job.
 ---
 
-`CleanUp` removes expired connection records and buffered pending messages that have
-outlived their retention window. It is intended for maintenance jobs or admin tooling,
-not as a replacement for the TTL settings your repositories already enforce.
+`CleanUp` deletes records that are no longer needed: sessions left behind by a crashed instance, stored
+messages past their lifetime, and push devices that have not been seen for a long time. **Pipewave never
+calls it for you.** Run it from a periodic job.
 
-```go
-aErr := h.i.Services().CleanUp(ctx)
+## Signature
+
+```go title="Signature"
+CleanUp(ctx context.Context) aerror.AError
 ```
 
-Cleanup is important because Pipewave can temporarily retain:
+## Parameters
 
-- authenticated sessions in `temp_disconnected`
-- transfer-ready sessions during graceful shutdown
-- buffered pending messages waiting for reconnect delivery
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the delete statements |
 
-Use this for explicit maintenance flows or admin tooling. Normal expiry handling should still be configured through your repositories and TTL settings.
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | All three steps succeeded |
+| `ErrUnexpectedBussiness` | At least one step failed. The other steps ran anyway, and the log names the one that failed |
+
+## Behaviour
+
+| Deletes | When | Setting |
+|---|---|---|
+| Session records | No heartbeat for about a minute | Fixed |
+| Stored messages | Older than their lifetime | [`PENDING_MSG_TTL`](/docs/embedded/configuration/#active_connection) |
+| Push devices | Not registered again for 30 days | [`PUSH.STALE_AFTER`](/docs/embedded/configuration/#push) |
+
+- It works on the shared database, so one run covers all instances. Running it on several at the same
+  time is harmless.
+- Leftover session records do not affect presence or sending, because those ignore old heartbeats. They
+  only take up space.
+- An instance that keeps running removes its own sessions when their reconnect window ends. `CleanUp` is
+  for what remains.
+- Devices are removed even if `PUSH.ENABLED` is false.
+
+## Example
+
+Every ten minutes is a good start:
+
+```go title="cleanup.go"
+package app
+
+import (
+    "context"
+    "log/slog"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// CleanUpLoop runs until ctx is cancelled. Start it with "go".
+func CleanUpLoop(ctx context.Context, pw pipewave.ModuleDelivery) {
+    ticker := time.NewTicker(10 * time.Minute)
+    defer ticker.Stop()
+
+    for {
+        select {
+        case <-ctx.Done():
+            return
+        case <-ticker.C:
+            runCtx, cancel := context.WithTimeout(ctx, time.Minute)
+            if aErr := pw.Services().CleanUp(runCtx); aErr != nil {
+                slog.Error("pipewave cleanup", "error", aErr, "cause", aErr.Unwrap())
+            }
+            cancel()
+        }
+    }
+}
+```
+
+Cancel the context before you call [Shutdown](/docs/embedded/module-api/shutdown/).
+
+## Related
+
+- [`ACTIVE_CONNECTION` settings](/docs/embedded/configuration/#active_connection)
+- [RegisterDevice](/docs/embedded/module-api/register-device/): keep devices fresh

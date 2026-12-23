@@ -16,6 +16,13 @@ export function canonicalUrl(path: string): string {
   return url.toString();
 }
 
+export const OG_SIZE = { width: 1200, height: 630 };
+
+/** Path of the social image of a page, rendered by src/app/og/[...slug]/route.tsx. */
+export function ogImagePath(path: string): string {
+  return `/og/${path.replace(/^\/|\/$/g, '')}/image.png`.replace('//', '/');
+}
+
 export function buildMetadata(args: {
   title: string;
   description: string;
@@ -23,6 +30,7 @@ export function buildMetadata(args: {
   keywords?: string[];
 }): Metadata {
   const url = canonicalUrl(args.path);
+  const image = { url: ogImagePath(args.path), ...OG_SIZE, alt: args.title };
   return {
     title: args.title,
     description: args.description,
@@ -34,7 +42,13 @@ export function buildMetadata(args: {
       url,
       siteName: SITE.name,
       type: 'article',
+      images: [image],
     },
-    twitter: { card: 'summary_large_image', title: args.title, description: args.description },
+    twitter: {
+      card: 'summary_large_image',
+      title: args.title,
+      description: args.description,
+      images: [image],
+    },
   };
 }

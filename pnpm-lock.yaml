@@ -14,9 +14,15 @@ importers:
       fumadocs-mdx:
         specifier: 15.3.1
         version: 15.3.1(@types/mdast@4.0.4)(@types/mdx@2.0.14)(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react@19.2.8)(rolldown@1.2.3)(vite@8.2.1(@types/node@26.2.0)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.0))
+      fumadocs-openapi:
+        specifier: 11.2.4
+        version: 11.2.4(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(fumadocs-ui@16.14.3(@types/mdx@2.0.14)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(tailwindcss@4.3.3))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       fumadocs-ui:
         specifier: 16.14.3
         version: 16.14.3(@types/mdx@2.0.14)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(tailwindcss@4.3.3)
+      mermaid:
+        specifier: 13.0.0
+        version: 13.0.0
       next:
         specifier: 16.3.2
         version: 16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
@@ -26,6 +32,9 @@ importers:
       react-dom:
         specifier: ^19.2.8
         version: 19.2.8(react@19.2.8)
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
       zod:
         specifier: ^4.4.3
         version: 4.4.3
@@ -63,6 +72,35 @@ packages:
   '@alloc/quick-lru@5.2.0':
     resolution: {integrity: sha512-UrcABB+4bUrFABwbluTIBErXwvbsU/V7TZWfmbgJfbkwiBuziS9gxdODUyuiecfdGQ85jglMW6juS3+z5TsKLw==}
     engines: {node: '>=10'}
+
+  '@babel/runtime@8.1.8':
+    resolution: {integrity: sha512-Ic76uDp4SBqEaSlti7RZxkC7ncrBzYlSVU3ZuSvvDqk2VKMjYBvFPuAYVLC8gXcky9Y4EBK6bLye4chPwLIyWQ==}
+
+  '@base-ui/react@1.10.0':
+    resolution: {integrity: sha512-2Q9d8oJc8kLosXENpQrEknEKWq21CRn/Ow9IPR1JeCWryZAse3mnfzLnKIhH4qbePSenfFP8rUuSG8lhCknBBg==}
+    peerDependencies:
+      '@date-fns/tz': ^1.2.0
+      '@types/react': ^17 || ^18 || ^19
+      date-fns: ^4.0.0
+      react: ^17 || ^18 || ^19
+      react-dom: ^17 || ^18 || ^19
+    peerDependenciesMeta:
+      '@date-fns/tz':
+        optional: true
+      '@types/react':
+        optional: true
+      date-fns:
+        optional: true
+
+  '@base-ui/utils@0.6.0':
+    resolution: {integrity: sha512-zLmpsv3so/UFg9AwCFWKUHKQFwltkotaozIlfOYgSqlyIwTyaMwHijpcLZicXcuxiz5hxeeIVBA4IGjoRQ/vhQ==}
+    peerDependencies:
+      '@types/react': ^17 || ^18 || ^19
+      react: ^17 || ^18 || ^19
+      react-dom: ^17 || ^18 || ^19
+    peerDependenciesMeta:
+      '@types/react':
+        optional: true
 
   '@emnapi/runtime@1.11.3':
     resolution: {integrity: sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA==}
@@ -248,12 +286,45 @@ packages:
       '@types/react':
         optional: true
 
+  '@fumadocs/api-docs@0.2.2':
+    resolution: {integrity: sha512-hNw6f75rnj4oWEv/n1dkiLrF/+LF+90RB5bgSI2anb3POM5OahFscr4uD9izuCNZ6KZAc80DysV/dRGXbusdiw==}
+    peerDependencies:
+      '@types/react': '*'
+      fumadocs-core: ^16.9.0
+      fumadocs-ui: ^16.9.0
+      json-schema-typed: '*'
+      react: ^19.2.0
+      react-dom: ^19.2.0
+    peerDependenciesMeta:
+      '@types/react':
+        optional: true
+      json-schema-typed:
+        optional: true
+
   '@fumadocs/tailwind@0.1.1':
     resolution: {integrity: sha512-BnPe52UxSaG8yKlHMKBxXw8h6GpK5qO55ci6+Qd5JnquTvIw6SpfbC1P+qAi82PuPWv1KZAWY8bxRk4+x9ctXw==}
     peerDependencies:
       tailwindcss: ^4.0.0
     peerDependenciesMeta:
       tailwindcss:
+        optional: true
+
+  '@fumari/json-schema-ts@1.0.2':
+    resolution: {integrity: sha512-1NHGl8Oqg50mhpWMvbhqnwFRLBugkGCRubLSH/TrAzTAS99x4z0xFgOVcbJne+yfaZv94ZNdmRWobDvUiZswPg==}
+    peerDependencies:
+      json-schema-typed: '*'
+    peerDependenciesMeta:
+      json-schema-typed:
+        optional: true
+
+  '@fumari/stf@1.1.0':
+    resolution: {integrity: sha512-ta/qVbB03SSQ29185hNkF4E+DcteLTuX6FOjzRpQehk5738VLkfw2mIZuejqrubmoRAeKfxSrtqLwnS9W9XgKQ==}
+    peerDependencies:
+      '@types/react': '*'
+      react: ^19.2.0
+      react-dom: ^19.2.0
+    peerDependenciesMeta:
+      '@types/react':
         optional: true
 
   '@img/colour@1.1.0':
@@ -436,6 +507,258 @@ packages:
 
   '@mdx-js/mdx@3.1.1':
     resolution: {integrity: sha512-f6ZO2ifpwAQIpzGWaBQT2TXxPv6z3RBzQKpVftEWN78Vl/YweF1uwussDx8ECAXVtr3Rs89fKyG9YlzUs9DyGQ==}
+
+  '@mermaid-js/core@13.0.0':
+    resolution: {integrity: sha512-JRZ3X1hfxN/WOmtM+7eAAFoqOmnPWjti4i6O7csP7YVSVtwETZFMHdtj7uZ+sP1AqbOElO9cPCCPMdF6NZmjmQ==}
+    engines: {node: '>=20'}
+
+  '@mermaid-js/diagram-agentflow@13.0.0':
+    resolution: {integrity: sha512-VG1/bHnw57sURbtGDiVBk7jRIGSLa+rqNQ+xzG5rVt2nO7ZtSDkMvBnayiM+majelac64myn5vACA0XuFqKaBQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-architecture@13.0.0':
+    resolution: {integrity: sha512-VPQFovSW4MgiHcidN6uhEWONB4Ktsvn459R1CJMqJWRLM+FQr+d+7OvRgIcPShMOfHAJkyIrw608mHcbs1qxWQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-block@13.0.0':
+    resolution: {integrity: sha512-8982stb8Ibd4x4Vdj/31pqqYzfDMSuZu+hAkvMKEEXklnnpjByE1xHXDt3fGP3TiBgLj/DI9EWHslcBZlOPqmQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-c4@13.0.0':
+    resolution: {integrity: sha512-2ArjNS08pQ7qO1pKZY0gRZz18BWDOHfeb8gDAZr5pJdG0PUJVhrx0n5db7n3vCLSfXV+phz+xN4ifdcT4gvt9Q==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-class@13.0.0':
+    resolution: {integrity: sha512-69senhdGf7ReXIsk4Bg0lwmUOn/RhJvAUbe65zWPGJR5O6AtEXxNpzKDMjoSUBLnBZonyNmaNqKX3lhqYjPPdg==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-cynefin@13.0.0':
+    resolution: {integrity: sha512-/jkXjEbpFX+Om2Tk8Jd33RA807+D4KQiTctcPzuoxySWWO126u/Qhi0eZnJLCCqD8C1r+mjEZrnSBG9zgRmeOg==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-er@13.0.0':
+    resolution: {integrity: sha512-4nQNNNWExbCz21m/kZedF1HFGoVDDJplagk4bX7WEDbcaClT04fiLoS4FbZabluv14dfdcmNoNE/dsSs/aMBLA==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-eventmodeling@13.0.0':
+    resolution: {integrity: sha512-cnh48se4SUUuhbV1m6lNo5p2TQRftc18lkA9S/SYZ0pxjzJasg9YwgIpE9/5vz0v7lgGSx1oc5hfZ1s/PXLICg==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-flowchart@13.0.0':
+    resolution: {integrity: sha512-w9WS/LHDkrxhhnjBHGH7uXi5yt6xu1KYg00HqC6O67mJxYKLmkI1Fc6z2eScwRQ4Sbx3BC0aYy9X8UzdSkjA2w==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-gantt@13.0.0':
+    resolution: {integrity: sha512-1uRFgbc6Abu6dMt4B+BYI8sDFWq07oiAW5U7HWWXkLFyxsyx2CPGv8Zwjk0C005q7uhopZAhZ5zRZq+ExPxaIw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-gitgraph@13.0.0':
+    resolution: {integrity: sha512-S44+v3HktyJaQo3zU1etT3cpoRNtVL3a4n9NrnxfR8nfwJbHGAGDBqkhmhbkzoXE67yaKBoxNV1vnITRHNygBA==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-info@13.0.0':
+    resolution: {integrity: sha512-QR67gGExsvj51M4pvo1Sk3hUxIqBPhvKZsP0IF/GP3uHV7raCd/VjAiXO4/GerCG6aIsYVcJ4bAw4DesvYSfrg==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-ishikawa@13.0.0':
+    resolution: {integrity: sha512-vbwi0YLhxnrIXPoSh02OtTW4QXWbIgfAO1iipZjo9UmRgNHsSbZtu4tgbiC92accxDHGCFcc1HaxTaEiFO6ToQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-journey@13.0.0':
+    resolution: {integrity: sha512-8nVCp5KQOnLeymdZX6spnVrYTqJm4rzHu2HuE4lyUTVelHgUa7fEfjpqjM5uRkJRuO30E86/aajOqyhc+GfJXA==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-json@13.0.0':
+    resolution: {integrity: sha512-+J/08H4UMDO/a4qNVfCepXCdl6dxHQ6ldV0wy8lXLcWHCa/9C/ulVUDQFGDi8Y3bLeXPfG9HwJqYO257Imi8OQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-kanban@13.0.0':
+    resolution: {integrity: sha512-F3xNKOYjjhYDxctTyZf+ZxIeCUZmj8MJLKTVXYToYQq88pn5dR2wkNSu9Ac5cjRpx2y+8ZoWVowsNKhZ2Jdqtw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-mindmap@13.0.0':
+    resolution: {integrity: sha512-+MJvxCAohHaWkibKMX8HlGOKQeEFC+W+PNt9kZMpBDgTdViKsWDca7UW+DcayMKzMDl3BA24H7h+d9N6mjXXig==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-packet@13.0.0':
+    resolution: {integrity: sha512-4L869lldKV6UGv60Thte7qa0iTdQbWAAq5C3kZ6uAY9ulld+uls1mTrgwsQ/Hpw5V9FqT1ZahXpDcOvys3Jnyw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-pie@13.0.0':
+    resolution: {integrity: sha512-K8uqH00Mkz/yCyiYNxjiLQmsA+icwaCdo9RJ1x2kUpQ6+ukrSaAkA6kVinIOp22nY+HZt9w46imiHFloPZZRgA==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-quadrant@13.0.0':
+    resolution: {integrity: sha512-ps7atUgZWlcdkd/SLEDnnlF9SE/FhZx8jbvI2cWgR5MhQaUI4YE0uWvO+Cm0jiRHtHlraKXmWs3lP8Q+2wfB6A==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-radar@13.0.0':
+    resolution: {integrity: sha512-v83gOEn7wv7Z2vDtsDUNqQcqwTr9TSJ7bXk0IyfUeLm1exD5f+rrHn5sZpDzQA6hh+QoMGaGTc6a8C5xveYHlw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-railroad@13.0.0':
+    resolution: {integrity: sha512-we2/EMdi/Ao+ov5dAwDnegiM118wfZYcNsX3Q+Rld70Zdimmn1xeB+axc/Uh8ayXXHNA5RjncEa8SYLlgQ4xMw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-requirement@13.0.0':
+    resolution: {integrity: sha512-RcxYUR+dGNsHse0LPlsM0GTYaBFblx7H5joUyXPUVfnPZiGpFqnKjDUtYR9SLS+wh6omMyVQ1D6Frmkoq/EnAA==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-sankey@13.0.0':
+    resolution: {integrity: sha512-6EKDLzq0PS1g1p83hFP1qsj6cJcfDjBt9/8oCKd39EILRYjU4ds0pFe3+9R6ATOihHWcicuT5XaVbb+lI0rXQQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-sequence@13.0.0':
+    resolution: {integrity: sha512-M+GgSP2efDB7lbpQ16//KxcPsq8JgTkVyxLd7vF1yeKP/nzhyyvHOsL8ABNqe0lXCfPtR+pA5dNPoFcTUhM34A==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-state@13.0.0':
+    resolution: {integrity: sha512-1JFEZv13FoWX8jjaD/bSvYpAsjFHMM3NwxHMMX0PqPEePjJw04Te8J3xSnUsUwaeZrNKuS/S31rnG+0wLOHnGw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-timeline@13.0.0':
+    resolution: {integrity: sha512-ie8SauXukA33QkOn1ZIm0/D42quyz9QxDnrjcALFBWsD8os+G8N+GPRfOSWrR123V+cj+h75eF4GDsc0OVOoug==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-treemap@13.0.0':
+    resolution: {integrity: sha512-sBQfJI62PLm0ch2BOToOtD01BkhZmsJ4ONU2SVaaWUvdOcKQWxNjH0B46s+WElpFPsX/6HJpbyOhbQEHqFgfKQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-treeview@13.0.0':
+    resolution: {integrity: sha512-eAPU1msYZA7xY8yETt2L6Yr2SmvPzl4a/Z5St5EXl0PeZL8zLugfeJqs79KABJgG+ckxgA8/jFb5pOUyOm97Kw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-usecase@13.0.0':
+    resolution: {integrity: sha512-zNvVG8Mde/ju19umDJfk/RnkpcZO6kFjiVhXL+rUGnS3fSS0urm0mbFMt62PhxBXft3C9J/EHZvkTj74prmJ9g==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-venn@13.0.0':
+    resolution: {integrity: sha512-cCjSjacDeYAnuODI7XBsevICwUzrfnjM4SzJ8EHIT5MJNMoFan4YiXfMgKVjbTVrwZ9Ydld4Tqg3zwb77Z8dEw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-wardley@13.0.0':
+    resolution: {integrity: sha512-oSykiiPJY12mxHzbge7KhW50ca+DDqEucRNJBSLLd6E3R5zlCwR0Aou7x7KUupxMi0vto0Tw3vyoUq5rr91Eww==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-xychart@13.0.0':
+    resolution: {integrity: sha512-VkPxejTHsdFgZhtLg5rG9Oj4tWUtlBeBe1AN+vVYp9SbpEytLOqyje//BYQvUTejA/AEEDElctpWjN3Bw0SVpw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/diagram-zenuml@13.0.0':
+    resolution: {integrity: sha512-0IxyAIHM9t1TWwAvrkkSeh1w5YJ092sC4TvZRyHOJ9y3EisppanOUe+w96gr4FquUCyAXLFQ1ZTQmz8hTkkjnA==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0
+
+  '@mermaid-js/mermaid-base@13.0.0':
+    resolution: {integrity: sha512-PwJMOTxGztNyocJeGWtWVtny3xnPdWjFK74q+LKk8zOWjjD0n10R00TStRT2AM+Bb9bieRM6axzNrioW/1Yi8A==}
+    engines: {node: '>=20'}
+
+  '@mermaid-js/shared@13.0.0':
+    resolution: {integrity: sha512-6joIC1KFJ4v2GaAFG72ypXk5Ja5oH/HwN51gY7H28+gCb7ZRg91Z7cPDrW0e8QTSsOjXIEMkzDw4vtg1mNm8CQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@mermaid-js/core': 13.0.0
 
   '@next/env@16.3.2':
     resolution: {integrity: sha512-8k4YoG8cM7LWlkfzGNYCRBbFNlernLiMw4s0btVl+CmmWqn3VpYypA72/5Feb1UWdxe6tHqr5KHP4p4Y4m9luA==}
@@ -943,6 +1266,14 @@ packages:
 
   '@rolldown/pluginutils@1.0.1':
     resolution: {integrity: sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==}
+
+  '@scalar/helpers@0.10.0':
+    resolution: {integrity: sha512-IAfnpIZnXY6ni+zyFMwWHBa5b/7yr4mCSvoTGR84oS9q4Quy2wjgafnr7CyfL65ney3iilBZHigZYLYqdqCu3Q==}
+    engines: {node: '>=22'}
+
+  '@scalar/json-magic@0.12.20':
+    resolution: {integrity: sha512-5JawJ1L3+ddDoKefkXsklKs6CmmTIcPDmkJPpAkbRi9QQiU9MUONQ4VSi2z3ij+8Ka4neNhsXBNG4itPjurBLg==}
+    engines: {node: '>=22'}
 
   '@shikijs/core@4.4.3':
     resolution: {integrity: sha512-QCR4q2ZO/ILJEuwiBMel4wdcTDb1JGwfjKTxPDF6x8ixOaluPrVqIn06C99AcRPhmYlBR56d/Fb+GN58GzExpg==}
@@ -1510,6 +1841,24 @@ packages:
       vite:
         optional: true
 
+  fumadocs-openapi@11.2.4:
+    resolution: {integrity: sha512-9j+yhluNmv6c4EpFP6uTikhxZrpJPxHpV3ALbB7uIPujLuyG1Pjbw7MekUAKMdNoxNhXpOU558FCM2rAljLXVg==}
+    peerDependencies:
+      '@scalar/api-client-react': ^2.0.20
+      '@types/react': '*'
+      fumadocs-core: ^16.10.0
+      fumadocs-ui: ^16.10.0
+      json-schema-typed: '*'
+      react: ^19.2.0
+      react-dom: ^19.2.0
+    peerDependenciesMeta:
+      '@scalar/api-client-react':
+        optional: true
+      '@types/react':
+        optional: true
+      json-schema-typed:
+        optional: true
+
   fumadocs-ui@16.14.3:
     resolution: {integrity: sha512-ASL9BgFxSe6VrbQ60nxVfpnKBPboeADp330JQvyEAqR1U8uw0T1+Vko8ySXRAWbivdZfYK5fZbCh78EOAMTEqw==}
     peerDependencies:
@@ -1810,6 +2159,11 @@ packages:
   mdast-util-to-string@4.0.0:
     resolution: {integrity: sha512-0H44vDimn51F0YwvxSJSm0eCDOJTRlmN0R1yBh4HLj9wiV1Dn0QoXGbvFAWj2hSItVTlCmBF1hqKlIyUBVFLPg==}
 
+  mermaid@13.0.0:
+    resolution: {integrity: sha512-0Uk8PJOpT+swi1Pl+tuja0rpeBFNpC8KXNQwFqyBvggxR3ywmM6fA4JJDSJCTjFvPHSjlly7dsuedjHZR4GGIQ==}
+    engines: {node: '>=20'}
+    hasBin: true
+
   micromark-core-commonmark@2.0.3:
     resolution: {integrity: sha512-RDBrHEMSxVFLg6xvnXmb1Ayr2WzLAWjeSATAoxwKYJV94TeNavgoIdA0a9ytzDSVzBy2YKFK+emCPOEibLeCrg==}
 
@@ -2101,6 +2455,9 @@ packages:
   remark@15.0.1:
     resolution: {integrity: sha512-Eht5w30ruCXgFmxVUSlNWQ9iiimq07URKeFS3hNc8cUWy1llX4KDWfyEDZRycMc+znsN9Ux5/tJ/BFdgdOwA3A==}
 
+  reselect@5.4.0:
+    resolution: {integrity: sha512-ctMQkknXkJENJBshtyFPQ649/icfW2AwdPI5yKPUaRXeCgjm0a+TSfVv+KCin5BrvMp6j58VCnfU4gDXiFEQEQ==}
+
   rolldown@1.2.3:
     resolution: {integrity: sha512-rn9wpmxplLf7NLNyCk9FyWh3FM43DbY8jOzCdEPzH7uflhTftRbCEpqi6Ly2osgoU8OwObtmavMbWLaWy4LX7A==}
     engines: {node: ^20.19.0 || >=22.12.0}
@@ -2255,6 +2612,11 @@ packages:
       '@types/react':
         optional: true
 
+  use-sync-external-store@1.7.0:
+    resolution: {integrity: sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==}
+    peerDependencies:
+      react: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
+
   vfile-location@5.0.3:
     resolution: {integrity: sha512-5yXvWDEgqeiYiBe1lbxYF7UMAIm/IcopxMHrMQDq3nvKcjPKIhZklUKL+AE7J7uApI4kwe2snsK+eI6UTj9EHg==}
 
@@ -2381,6 +2743,31 @@ snapshots:
 
   '@alloc/quick-lru@5.2.0': {}
 
+  '@babel/runtime@8.1.8': {}
+
+  '@base-ui/react@1.10.0(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)':
+    dependencies:
+      '@babel/runtime': 8.1.8
+      '@base-ui/utils': 0.6.0(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@floating-ui/react-dom': 2.1.9(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@floating-ui/utils': 0.2.12
+      react: 19.2.8
+      react-dom: 19.2.8(react@19.2.8)
+      use-sync-external-store: 1.7.0(react@19.2.8)
+    optionalDependencies:
+      '@types/react': 19.2.18
+
+  '@base-ui/utils@0.6.0(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)':
+    dependencies:
+      '@babel/runtime': 8.1.8
+      '@floating-ui/utils': 0.2.12
+      react: 19.2.8
+      react-dom: 19.2.8(react@19.2.8)
+      reselect: 5.4.0
+      use-sync-external-store: 1.7.0(react@19.2.8)
+    optionalDependencies:
+      '@types/react': 19.2.18
+
   '@emnapi/runtime@1.11.3':
     dependencies:
       tslib: 2.8.1
@@ -2488,9 +2875,38 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.2.18
 
+  '@fumadocs/api-docs@0.2.2(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(fumadocs-ui@16.14.3(@types/mdx@2.0.14)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(tailwindcss@4.3.3))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)':
+    dependencies:
+      '@base-ui/react': 1.10.0(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@fuma-translate/react': 1.0.2(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@fumari/stf': 1.1.0(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@scalar/json-magic': 0.12.20
+      class-variance-authority: 0.7.1
+      cnfast: 0.1.0
+      fumadocs-core: 16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3)
+      fumadocs-ui: 16.14.3(@types/mdx@2.0.14)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(tailwindcss@4.3.3)
+      github-slugger: 2.0.0
+      lucide-react: 1.31.0(react@19.2.8)
+      react: 19.2.8
+      react-dom: 19.2.8(react@19.2.8)
+    optionalDependencies:
+      '@types/react': 19.2.18
+    transitivePeerDependencies:
+      - '@date-fns/tz'
+      - date-fns
+
   '@fumadocs/tailwind@0.1.1(tailwindcss@4.3.3)':
     optionalDependencies:
       tailwindcss: 4.3.3
+
+  '@fumari/json-schema-ts@1.0.2': {}
+
+  '@fumari/stf@1.1.0(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)':
+    dependencies:
+      react: 19.2.8
+      react-dom: 19.2.8(react@19.2.8)
+    optionalDependencies:
+      '@types/react': 19.2.18
 
   '@img/colour@1.1.0':
     optional: true
@@ -2647,6 +3063,186 @@ snapshots:
       vfile: 6.0.3
     transitivePeerDependencies:
       - supports-color
+
+  '@mermaid-js/core@13.0.0': {}
+
+  '@mermaid-js/diagram-agentflow@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-architecture@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-block@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-c4@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-class@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-cynefin@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-er@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-eventmodeling@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-flowchart@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-gantt@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-gitgraph@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-info@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-ishikawa@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-journey@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-json@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-kanban@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-mindmap@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-packet@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-pie@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-quadrant@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-radar@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-railroad@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-requirement@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-sankey@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-sequence@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-state@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-timeline@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-treemap@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-treeview@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-usecase@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-venn@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-wardley@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-xychart@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/diagram-zenuml@13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
+
+  '@mermaid-js/mermaid-base@13.0.0':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+
+  '@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0)':
+    dependencies:
+      '@mermaid-js/core': 13.0.0
 
   '@next/env@16.3.2': {}
 
@@ -3070,6 +3666,14 @@ snapshots:
     optional: true
 
   '@rolldown/pluginutils@1.0.1': {}
+
+  '@scalar/helpers@0.10.0': {}
+
+  '@scalar/json-magic@0.12.20':
+    dependencies:
+      '@scalar/helpers': 0.10.0
+      pathe: 2.0.3
+      yaml: 2.9.0
 
   '@shikijs/core@4.4.3':
     dependencies:
@@ -3564,6 +4168,34 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
+  fumadocs-openapi@11.2.4(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(fumadocs-ui@16.14.3(@types/mdx@2.0.14)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(tailwindcss@4.3.3))(react-dom@19.2.8(react@19.2.8))(react@19.2.8):
+    dependencies:
+      '@fuma-translate/react': 1.0.2(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@fumadocs/api-docs': 0.2.2(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(fumadocs-ui@16.14.3(@types/mdx@2.0.14)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(tailwindcss@4.3.3))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@fumari/json-schema-ts': 1.0.2
+      '@fumari/stf': 1.1.0(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      '@scalar/json-magic': 0.12.20
+      chokidar: 5.0.0
+      class-variance-authority: 0.7.1
+      cnfast: 0.1.0
+      fumadocs-core: 16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3)
+      fumadocs-ui: 16.14.3(@types/mdx@2.0.14)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(tailwindcss@4.3.3)
+      github-slugger: 2.0.0
+      hast-util-to-jsx-runtime: 2.3.6
+      lucide-react: 1.31.0(react@19.2.8)
+      react: 19.2.8
+      react-dom: 19.2.8(react@19.2.8)
+      remark: 15.0.1
+      remark-rehype: 11.1.2
+      shiki: 4.4.3
+      yaml: 2.9.0
+    optionalDependencies:
+      '@types/react': 19.2.18
+    transitivePeerDependencies:
+      - '@date-fns/tz'
+      - date-fns
+      - supports-color
+
   fumadocs-ui@16.14.3(@types/mdx@2.0.14)(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(fumadocs-core@16.14.3(@mdx-js/mdx@3.1.1)(@types/estree-jsx@1.0.5)(@types/hast@3.0.5)(@types/mdast@4.0.4)(@types/react@19.2.18)(lucide-react@1.31.0(react@19.2.8))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(zod@4.4.3))(next@16.3.2(@types/node@26.2.0)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(tailwindcss@4.3.3):
     dependencies:
       '@fuma-translate/react': 1.0.2(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
@@ -4011,6 +4643,46 @@ snapshots:
   mdast-util-to-string@4.0.0:
     dependencies:
       '@types/mdast': 4.0.4
+
+  mermaid@13.0.0:
+    dependencies:
+      '@mermaid-js/core': 13.0.0
+      '@mermaid-js/diagram-agentflow': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-architecture': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-block': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-c4': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-class': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-cynefin': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-er': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-eventmodeling': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-flowchart': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-gantt': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-gitgraph': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-info': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-ishikawa': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-journey': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-json': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-kanban': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-mindmap': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-packet': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-pie': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-quadrant': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-radar': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-railroad': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-requirement': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-sankey': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-sequence': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-state': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-timeline': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-treemap': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-treeview': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-usecase': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-venn': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-wardley': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-xychart': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/diagram-zenuml': 13.0.0(@mermaid-js/core@13.0.0)(@mermaid-js/shared@13.0.0(@mermaid-js/core@13.0.0))
+      '@mermaid-js/mermaid-base': 13.0.0
+      '@mermaid-js/shared': 13.0.0(@mermaid-js/core@13.0.0)
 
   micromark-core-commonmark@2.0.3:
     dependencies:
@@ -4509,6 +5181,8 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
+  reselect@5.4.0: {}
+
   rolldown@1.2.3:
     dependencies:
       '@oxc-project/types': 0.143.0
@@ -4694,6 +5368,10 @@ snapshots:
       tslib: 2.8.1
     optionalDependencies:
       '@types/react': 19.2.18
+
+  use-sync-external-store@1.7.0(react@19.2.8):
+    dependencies:
+      react: 19.2.8
 
   vfile-location@5.0.3:
     dependencies:

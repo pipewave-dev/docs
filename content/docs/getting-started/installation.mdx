@@ -1,0 +1,189 @@
+---
+title: Installation
+description: Install the Pipewave Go module or server image and the client SDK for React, Vue or vanilla JavaScript, find the current versions, and check requirements.
+---
+
+A Pipewave setup has three parts: the backend, a client SDK, and storage. For the backend
+you add a Go module to your program, or run the standalone server. For the client you
+install one npm package. PostgreSQL and Valkey store sessions and connect your servers.
+
+If you want to try it first, follow a quickstart. It includes everything on this page:
+
+<Cards>
+<Card title="Quickstart: embedded mode" href="/docs/getting-started/quickstart-embedded/">Your backend is written in Go</Card>
+<Card title="Quickstart: server mode" href="/docs/getting-started/quickstart-server/">Your backend uses any other language</Card>
+</Cards>
+
+## Find the current versions
+
+Commands on this site show placeholders: `%GO_VERSION%` for the Go module and
+`%SDK_VERSION%` for the npm packages. Pipewave is in pre-release, so always write the exact
+version instead of using `latest`.
+
+List the published versions:
+
+```bash
+go list -m -versions github.com/pipewave-dev/go-pkg
+npm view @pipewave/core dist-tags
+```
+
+Take the newest version from the first command and the `beta` tag from the second. Without
+Go installed, look at the [tags on GitHub](https://github.com/pipewave-dev/go-pkg/tags).
+
+<Callout type="warn" title="Do not install without a version">
+A plain `npm install @pipewave/react` installs the `latest` tag. During the pre-release that
+is an older build that cannot talk to the current backend.
+</Callout>
+
+Upgrade the backend and the SDK together. They must speak the same wire protocol version.
+[Compatibility](/docs/reference/compatibility/) lists which releases match.
+
+## Backend
+
+Pick one. [Choosing a mode](/docs/modes/choosing-a-mode/) compares them.
+
+<Tabs items={['Embedded (Go module)', 'Server (Docker)', 'Server (Go binary)']}>
+<Tab value="Embedded (Go module)">
+
+Needs Go 1.25.5 or newer. Run this inside your Go module:
+
+```bash
+go get github.com/pipewave-dev/go-pkg@%GO_VERSION%
+```
+
+The import path is `github.com/pipewave-dev/go-pkg`, and the package name is `pipewave`.
+
+</Tab>
+<Tab value="Server (Docker)">
+
+There is no published image yet. Build one from the repository, without cloning it:
+
+```bash
+docker build -t %SERVER_IMAGE% "https://github.com/pipewave-dev/go-pkg.git#%GO_VERSION%"
+```
+
+If you run it in a cluster, push the image to your own registry.
+
+</Tab>
+<Tab value="Server (Go binary)">
+
+Needs Go 1.25.5 or newer:
+
+```bash
+go install github.com/pipewave-dev/go-pkg/cmd/pipewave-server@%GO_VERSION%
+pipewave-server -config config.yaml
+```
+
+The binary is installed in `$(go env GOPATH)/bin`. Add that directory to your `PATH`. The
+[server quickstart](/docs/getting-started/quickstart-server/) has a minimal `config.yaml`.
+
+</Tab>
+</Tabs>
+
+## Client SDK
+
+Install the one package for your framework:
+
+| Your project | Package |
+|---|---|
+| React 17 or newer | [`@pipewave/react`](/docs/sdk/react/) |
+| Vue 3 | [`@pipewave/vue`](/docs/sdk/vue/) |
+| Any other, or none | [`@pipewave/vanilla`](/docs/sdk/vanilla/) |
+
+<Tabs items={['npm', 'pnpm', 'yarn', 'bun']}>
+<Tab value="npm">
+
+```bash
+npm install @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="pnpm">
+
+```bash
+pnpm add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="yarn">
+
+```bash
+yarn add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="bun">
+
+```bash
+bun add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+</Tabs>
+
+All packages are ES modules only. With TypeScript, use 5.7 or newer and
+`"moduleResolution": "bundler"`. See
+[Choosing a package](/docs/sdk/choosing-a-package/) for the feature comparison.
+
+## Storage
+
+Pipewave needs a database and Valkey at startup, also with a single server. It does not
+start without them.
+
+| Service | What Pipewave keeps there |
+|---|---|
+| PostgreSQL | Sessions, messages for clients that are reconnecting, push devices |
+| Valkey | Messages between servers, long-polling queues, connection tokens |
+
+This release is tested with PostgreSQL 16 and Valkey 8. To run both for local development,
+create `compose.yaml`:
+
+```yaml title="compose.yaml"
+services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "26379:6379"
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pipewave
+      POSTGRES_PASSWORD: pipewave
+      POSTGRES_DB: pipewave
+    ports:
+      - "25432:5432"
+```
+
+```bash
+docker compose up -d
+```
+
+### Create the tables
+
+Set `AUTO_MIGRATION: true` (`AutoMigration` in a Go struct) and Pipewave creates or upgrades
+its tables at startup.
+
+<Callout type="warn" title="Known limits">
+- With `AUTO_MIGRATION: false`, Pipewave only checks the schema, and panics if it is missing
+  or older than the release needs. Keep it on for the first start and for the first start
+  after an upgrade. [Compatibility](/docs/reference/compatibility/#database-schema) shows
+  how to apply the change by hand.
+- DynamoDB can be selected instead of PostgreSQL, but it is not ready for use in this
+  release: presence and message replay do not work. See
+  [Adapters](/docs/architecture/adapters/#dynamodb).
+</Callout>
+
+## Optional services
+
+| Service | Needed for |
+|---|---|
+| NATS with JetStream | [Callbacks over pub/sub](/docs/server/pubsub/), server mode only |
+| Firebase project | [Push notifications](/docs/guides/push-notifications/) to users who are offline |
+| Prometheus | [Metrics](/docs/guides/observability/) |
+
+## What to read next
+
+- [Quickstart: embedded mode](/docs/getting-started/quickstart-embedded/) or
+  [Quickstart: server mode](/docs/getting-started/quickstart-server/)
+- [Core concepts](/docs/getting-started/concepts/)

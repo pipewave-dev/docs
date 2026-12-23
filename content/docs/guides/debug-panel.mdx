@@ -1,167 +1,188 @@
 ---
-title: "Using the debug panel"
-description: PipewaveDebugger is a visual panel rendered inside your app during development for inspecting connection status, active transport, and live message traffic.
+title: Use the debug panel
+description: "Add PipewaveDebugger to a React app to watch connection events and decode messages as they are sent and received. Covers props, decoders and layouts."
 ---
 
-The debug panel gives you a live view of what a Pipewave connection is doing without
-adding your own logging: current status, which transport is active, and messages as
-they are sent and received.
+`PipewaveDebugger` is a panel that lists every connection event and message in your React
+app, and decodes the payload when you click a message. It is included in
+`@pipewave/react`. Vue and vanilla apps have no panel; log frames
+with [`onData`](/docs/sdk/core/#subscriptions) instead, or see the
+[Vue alternative](/docs/sdk/vue/#use-the-client-directly).
 
-This guide walks through mounting the debugger in a React app, reading its panels, and
-using it to diagnose connection and message-handling issues during development.
+## Add the panel
 
-`PipewaveDebugger` is the visual debugging surface shipped with `@pipewave/react`.
-There is no Vue equivalent — see
-[What Vue does not have](/docs/sdk/vue/#what-vue-does-not-have).
+Render it inside `PipewaveProvider`, in development only. This example uses Vite's
+development flag. In Next.js, use `process.env.NODE_ENV === 'development'` and read
+[server rendering](#server-rendering).
 
-## Mounting it
+```tsx title="App.tsx"
+import type { ReactNode } from 'react'
+import { PipewaveDebugger, PipewaveProvider } from '@pipewave/react'
 
-`PipewaveDebugger` must be rendered inside `PipewaveProvider`.
+const config = {
+  backendEndpoint: 'localhost:8080/pipewave',
+  insecure: true,
+  getAccessToken: async () => 'alice',
+}
 
-```tsx
-import { PipewaveProvider, PipewaveModuleConfig, PipewaveDebugger } from '@pipewave/react'
-
-const config = new PipewaveModuleConfig({
-    backendEndpoint: 'localhost:8080/pipewave',
-    getAccessToken: async () => yourToken,
-})
-
-function App() {
-    return (
-        <PipewaveProvider config={config}>
-            <YourAppContent />
-            {import.meta.env.DEV && <PipewaveDebugger />}
-        </PipewaveProvider>
-    )
+export function App({ children }: { children: ReactNode }) {
+  return (
+    <PipewaveProvider config={config}>
+      {children}
+      {import.meta.env.DEV && <PipewaveDebugger />}
+    </PipewaveProvider>
+  )
 }
 ```
 
-## Layout modes
+A **🐛 PW** button appears in the bottom left corner. Click it to open the panel.
 
-```tsx
-<PipewaveDebugger layoutMode="overlay" />
-<PipewaveDebugger layoutMode="docked" />
+- **Something else must open the connection.** The panel only listens. If no mounted
+  component uses a Pipewave hook, it stays empty.
+- **Earlier events are missing.** The panel records from the moment it mounts, even while
+  it is closed.
+- **It needs `https://` or `localhost`.** The panel creates IDs with `crypto.randomUUID()`,
+  which browsers do not provide on other `http://` addresses, such as a LAN IP.
+
+## Read the log
+
+| Event | Meaning |
+|---|---|
+| `open`, `close` | The connection opened or closed |
+| `status` | The [status](/docs/sdk/errors-and-reconnection/#connection-states) changed |
+| `reconnect` | A WebSocket retry was scheduled, with its attempt number |
+| `maxRetry` | The client gave up and suspended |
+| `transport` | The client fell back to long polling |
+| `error` | The browser reported a socket error |
+| `sent` | Your code called `send`. It is logged even if the call was rejected |
+| `recv` | A message arrived, or a backend error (`hasError: true`) |
+
+Click a `sent` or `recv` row to decode its payload. Use the message-type buttons above the
+list to filter it; connection events always stay visible. The panel also has a control for
+the number of rows to keep, a button to clear them, and an **Enable** checkbox that pauses
+recording.
+
+## Disconnect and connect
+
+**Disconnect** closes the connection and turns automatic reconnect off. **Connect** turns
+it back on and connects. Use them to see how your UI looks while offline.
+
+They do not test the retry logic, because Disconnect switches it off. To test that, stop
+your backend while the page is open.
+
+## Choose a decoder
+
+Four decoders are built in: `utf8`, `msgpack`, `hex` and `base64`. The panel starts with
+`utf8` and remembers your choice in `localStorage`. If you set `defaultDecoderId`, that
+decoder is selected each time the panel opens.
+
+For other formats, add your own. This decoder shows JSON payloads as formatted text:
+
+```tsx title="DevTools.tsx"
+import { PipewaveDebugger, type DecoderDef } from '@pipewave/react'
+
+// Module scope, so the array is not rebuilt on every render.
+const decoders: DecoderDef[] = [
+  {
+    id: 'json',
+    name: 'JSON',
+    fn: (data, context) => {
+      if (context?.hasError || data.length === 0) return '(empty)'
+      return JSON.parse(new TextDecoder().decode(data))
+    },
+  },
+]
+
+export function DevTools() {
+  return <PipewaveDebugger customDecoders={decoders} defaultDecoderId="json" />
+}
 ```
 
-| Mode | Behavior |
-|---|---|
-| `overlay` | Renders above the page using a portal to `document.body` |
-| `docked` | Renders inside the normal React tree so it can participate in page layout |
+```ts title="Signature"
+type DecoderDef = {
+  id: string
+  name: string
+  builtin?: boolean // set by the panel, leave it out
+  fn: (data: Uint8Array, context?: DecoderContext) => DecoderOutput
+}
 
-Use `overlay` for quick local debugging and `docked` when embedding the debugger in
-an admin shell or split-pane tool.
+interface DecoderContext {
+  msgId?: string
+  msgType?: string | number
+  returnToId?: string // on received messages only
+  size?: number // bytes
+  hasError?: boolean // on received messages only
+}
+
+type DecoderOutput =
+  | string | number | boolean | null
+  | Record<string, unknown>
+  | unknown[]
+```
+
+- Objects and arrays are shown as indented JSON.
+- If `fn` throws, the panel shows `[Error]` and the message, and keeps working.
+- A decoder without an `id`, `name` or `fn`, or with the `id` of a built-in one, is ignored
+  without a warning.
 
 ## Props
 
-```tsx
-<PipewaveDebugger
-    layoutMode="overlay"
-    panelSide="right"
-    defaultEnabled={false}
-    maxLogs={100}
-    buttonLabel="PW Debug"
-    buttonPosition={{ bottom: 24, right: 24 }}
-/>
-```
+All props are optional.
 
 | Prop | Type | Default | Description |
 |---|---|---|---|
-| `layoutMode` | `'overlay'` or `'docked'` | `'overlay'` | Choose portal overlay or layout-aware docked mode |
-| `defaultEnabled` | `boolean` | `true` | Start collecting logs on mount |
-| `maxLogs` | `number` | `200` | Maximum log entries kept in memory |
-| `buttonLabel` | `string` | a bug emoji plus "PW" | Floating toggle label |
-| `buttonPosition` | `ButtonPosition` | bottom-left corner | Floating toggle placement |
-| `panelSide` | `'left'` or `'right'` | `'left'` | Overlay panel side |
-| `customDecoders` | an array of decoder definitions | — | Additional payload decoders — see below |
-| `defaultDecoderId` | `string` | — | Id of the decoder preselected when the panel opens |
+| `defaultEnabled` | `boolean` | `true` | Record events from the start |
+| `maxLogs` | `number` | `200` | Number of rows to keep. Can be changed in the panel |
+| `buttonLabel` | `string` | `'🐛 PW'` | Text of the button that opens the panel |
+| `buttonPosition` | `{ top?, bottom?, left?, right? }`, each `number \| string` | `{ bottom: 16, left: 16 }` | Position of that button. Replaces the default, so set both axes |
+| `layoutMode` | `'overlay' \| 'docked'` | `'overlay'` | See [layouts](#layouts) |
+| `panelSide` | `'left' \| 'right'` | `'left'` | Side on which the overlay first opens, or the side of the border when docked |
+| `customDecoders` | `DecoderDef[]` | `[]` | Added after the built-in decoders |
+| `defaultDecoderId` | `string` | none | Decoder to select when the panel opens |
 
-## Debug-only transport controls
+## Layouts
 
-The debugger exposes development-only controls to simulate an unexpected disconnect,
-and to force a reconnect after that simulated disconnect. These controls
-intentionally bypass the normal subscription-count behavior used by the transport
-layer, so treat them as testing tools rather than production APIs.
+`overlay` floats above the page. Drag it by its header, and resize it from the bottom right
+corner.
 
-## Event inspection
+`docked` renders the panel where you place the component, so it takes part in your layout.
+It is 320 to 480 pixels wide and fills the height of its parent:
 
-The debugger can inspect sent and received frames, transport changes, reconnect
-attempts, and status transitions. Four decoders are built in:
+```tsx title="Shell.tsx"
+import type { ReactNode } from 'react'
+import { PipewaveDebugger } from '@pipewave/react'
 
-| Id | Name |
-|---|---|
-| `utf8` | utf-8 text |
-| `msgpack` | msgpack |
-| `hex` | hex |
-| `base64` | base64 |
-
-## Custom decoders
-
-Built-in decoders cover generic formats. If your payloads use protobuf, a bespoke
-binary header, or an encrypted envelope, register your own — the supporting types are
-exported from `@pipewave/react`.
-
-```tsx
-import type { DecoderDef, DecoderContext, DecoderOutput } from '@pipewave/react'
+export function Shell({ children }: { children: ReactNode }) {
+  return (
+    <div style={{ display: 'flex', height: '100vh' }}>
+      <main style={{ flex: 1 }}>{children}</main>
+      <PipewaveDebugger layoutMode="docked" panelSide="right" />
+    </div>
+  )
+}
 ```
 
-```tsx
-export type DecoderDef = {
-    id: string
-    name: string
-    builtin?: boolean
-    fn: (data: Uint8Array, context?: DecoderContext) => DecoderOutput
-}
+## Server rendering
 
-export interface DecoderContext {
-    msgId?: string
-    msgType?: string | number
-    returnToId?: string
-    size?: number
-    hasError?: boolean
-}
+The panel uses `document.body` in both layouts and fails when rendered on a server. Mount it
+after the first render in the browser:
 
-export type DecoderOutput =
-    | string | number | boolean | null
-    | Record<string, unknown>
-    | unknown[]
+```tsx title="ClientDebugger.tsx"
+'use client'
+
+import { useEffect, useState } from 'react'
+import { PipewaveDebugger } from '@pipewave/react'
+
+export function ClientDebugger() {
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => setMounted(true), [])
+
+  return mounted ? <PipewaveDebugger /> : null
+}
 ```
 
-Return a string for a flat rendering, or an object/array to get a structured view.
-Handle your own failures — a decoder that throws will surface as a broken entry
-rather than a readable message:
+## Related
 
-```tsx
-import { PipewaveDebugger, type DecoderDef } from '@pipewave/react'
-import { MyPayload } from './generated/my_payload_pb'
-
-const protobufDecoder: DecoderDef = {
-    id: 'my-protobuf',
-    name: 'MyPayload (protobuf)',
-    fn: (data, context) => {
-        // Only this message type is protobuf; let other frames fall through readably
-        if (context?.msgType !== 'MY_PAYLOAD') {
-            return `[not MyPayload] ${data.byteLength} bytes`
-        }
-        try {
-            return MyPayload.deserializeBinary(data).toObject()
-        } catch (e) {
-            return `[protobuf error] ${e}`
-        }
-    },
-}
-
-<PipewaveDebugger
-    customDecoders={[protobufDecoder]}
-    defaultDecoderId="my-protobuf"
-/>
-```
-
-`defaultDecoderId` accepts a built-in id too — `defaultDecoderId="hex"` is a good
-default when you are debugging framing rather than payloads. Custom decoders are
-listed alongside the built-ins, and the active choice is remembered across reloads.
-
-## Browser-only note
-
-Overlay mode renders through `document.body`, so the debugger is intended for
-browser-side development tooling. Avoid rendering it in server-side-rendering-only
-environments.
+- [Errors and reconnection](/docs/sdk/errors-and-reconnection/)
+- [React reference](/docs/sdk/react/)
+- [Troubleshooting](/docs/troubleshooting/)

@@ -1,52 +1,174 @@
 ---
 title: Storage and pubsub adapters
-description: Pipewave persists session and message state through pluggable adapters, with built-in support for PostgreSQL and DynamoDB storage and pubsub or queue-backed cross-instance messaging.
+description: The storage, queue and pub/sub adapters Pipewave ships for PostgreSQL, DynamoDB and Valkey, what each one stores, and the Go interfaces to implement your own.
 ---
 
-Pipewave does not hard-code a single database or message bus. Session records,
-pending-message buffers, and cross-instance coordination all go through adapter
-interfaces, so you choose the backing infrastructure that fits your deployment.
+Pipewave reaches its infrastructure through three factories that you pass to
+`pipewave.New`: a repository for sessions and stored messages, a queue for long polling, and
+pub/sub between containers. Use PostgreSQL for the repository and Valkey for the other two.
+In server mode the binary wires them for you, and `SERVER.REPOSITORY` selects the database.
 
-This page lists the adapters shipped with `go-pkg` today — including PostgreSQL and
-DynamoDB for storage, and pubsub/queue/cache adapters for cross-instance coordination —
-and what implementing a custom adapter involves.
+## Shipped adapters
 
-## Adapters shipped in `go-pkg/provider`
-
-The directory `github.com/pipewave-dev/go-pkg/provider` ships the following adapters. Each is wired up through the dependency-injection container (`samber/do`) and exposed to your application via the corresponding factory when constructing `pipewave.PipewaveConfig`.
-
-| Adapter | Package | Role |
+| `PipewaveConfig` field | Import path | Value |
 |---|---|---|
-| `postgres` | `provider/postgres` | PostgreSQL client and migrations; backs `RepositoryFactory` via `pwRepo.PostgresRepo`, storing active-connection and pending-message state. |
-| `dynamodb` | `provider/dynamodb` | DynamoDB client and migrations; the alternative `RepositoryFactory` backend to PostgreSQL, same storage responsibilities. |
-| `pubsub` | `provider/pubsub` | Defines the `PubsubAdapter` factory type used for cross-container broadcast (for example `pwPubsub.PubsubValkey`, used for `PubsubFactory`). |
-| `queue` | `provider/queue` | Defines the `QueueAdapter` factory type used for the queue backend (for example `pwQueue.QueueValkey`, used for `QueueFactory`). |
-| `cache-provider` | `provider/cache-provider` | Wraps a cache backend (Valkey by default) behind `cache.CacheProvider`, and provides `CacheThis`, a singleflight-guarded read-through cache helper. |
-| `config-provider` | `provider/config-provider` | Loads and validates the `EnvType` configuration tree, from either a YAML file or a Go struct (`ConfigFromStruct`), and exposes it as `ConfigStore`. |
-| `fn-collector` | `provider/fn-collector` | A priority-ordered registry of cleanup/startup callbacks (`FnCollector`) that other providers register against, so shutdown and init order is centrally controlled. |
-| `healthy-provider` | `provider/healthy-provider` | Tracks process health as an atomic boolean plus a history log, exposed via `IsHealthy()` / `SetHealthy()` / `SetUnhealthy()` for liveness/readiness probes. |
-| `metrics-provider` | `provider/metrics-provider` | Owns the process-level metrics pipeline: a Prometheus exporter, the global OpenTelemetry `MeterProvider`, and a dedicated `/metrics` HTTP listener. |
-| `mux-middleware` | `provider/mux-middleware` | Builds the shared HTTP middleware chain (access logging, trace ID propagation, query-param redaction for sensitive fields like `tk`) applied to Pipewave's mux. |
-| `observer-provider` | `provider/observer-provider` | Wires up structured observability (trace ID extraction, service name/version/environment tagging) on top of the OpenTelemetry provider. |
-| `otel-provider` | `provider/otel-provider` | Configures the OpenTelemetry exporter (or a no-op "discard" exporter when tracing is disabled) and registers its shutdown with the cleanup task collector. |
-| `validation-provider` | `provider/validation-provider` | Exposes a `ValidationProvider` used to validate incoming request/config data. |
-| `worker-pool-provider` | `provider/worker-pool-provider` | Sizes and constructs the shared worker pool used for background/async work, flooring the pool at a minimum worker count and using `GOMAXPROCS` (not raw CPU count) so it respects container CPU quotas. |
+| `RepositoryFactory` | `github.com/pipewave-dev/go-pkg/export/adapters/repo/postgresql` | `PostgresRepo` |
+| `RepositoryFactory` | `github.com/pipewave-dev/go-pkg/export/adapters/repo/dynamodb` | `DynamoRepo`, see the [limits](#dynamodb) |
+| `QueueFactory` | `github.com/pipewave-dev/go-pkg/export/adapters/queue/valkey` | `QueueValkey` |
+| `PubsubFactory` | `github.com/pipewave-dev/go-pkg/export/adapters/pubsub/valkey` | `PubsubValkey` |
 
-Note that `queue` and `pubsub` under `provider/` define the *adapter factory types*; the concrete Valkey implementations you pass as `RepositoryFactory` / `QueueFactory` / `PubsubFactory` live under `export/adapters/` (`export/adapters/repo/postgresql`, `export/adapters/repo/dynamodb`, `export/adapters/queue/valkey`, `export/adapters/pubsub/valkey`).
+Every one of these packages is named `adapters`, so give them aliases:
 
-## Storage adapters in practice
+```go title="main.go"
+package main
 
-The two storage adapters — `postgres` and `dynamodb` — both implement the same repository interfaces used throughout the core service layer, including:
+import (
+	pipewave "github.com/pipewave-dev/go-pkg"
+	pwPubsub "github.com/pipewave-dev/go-pkg/export/adapters/pubsub/valkey"
+	pwQueue "github.com/pipewave-dev/go-pkg/export/adapters/queue/valkey"
+	pwRepo "github.com/pipewave-dev/go-pkg/export/adapters/repo/postgresql"
+)
 
-- `ActiveConnStore` — tracks `instance_id`, `holder_id`, `connection_type`, `status`, and heartbeat/reconnect metadata per session
-- `PendingMessageRepo` — stores pre-wrapped WebSocket response bytes for temporarily disconnected sessions, keyed by `userID:instanceID`
+func newPipewave() pipewave.ModuleDelivery {
+	return pipewave.New(pipewave.PipewaveConfig{
+		ConfigStore:       pipewave.ConfigFromYAML([]string{"config.yaml"}),
+		RepositoryFactory: pwRepo.PostgresRepo,
+		QueueFactory:      pwQueue.QueueValkey,
+		PubsubFactory:     pwPubsub.PubsubValkey,
+	})
+}
+```
 
-You select one via `RepositoryFactory` when constructing `pipewave.PipewaveConfig` — see the [embedded quickstart](/docs/getting-started/quickstart-embedded/) for a working example with PostgreSQL. `AUTO_MIGRATION` controls whether the selected adapter creates or verifies its backing schema/tables on startup.
+All three are required. `New` panics when one is `nil`. The
+[embedded quickstart](/docs/getting-started/quickstart-embedded/) has a complete program.
 
-## Cross-instance coordination
+## What each adapter holds
 
-`pubsub` and `queue` back the multi-instance routing model described in [Scaling Pipewave horizontally](/docs/architecture/scaling/): targeted sends, reconnect/transfer control signals, and cross-container ACK resolution are all published and consumed through these adapters. The shipped implementations under `export/adapters/pubsub/valkey` and `export/adapters/queue/valkey` are Valkey/Redis-compatible.
+| Adapter | Data | If it is unavailable |
+|---|---|---|
+| Repository | Sessions, messages stored for replay, push devices, schema version | New connections are rejected. Sends that look up a user or session return an error |
+| Pub/sub | Messages passed between containers | Broadcasts return an error. `SendToUser` and `SendToSession` log the failure and return `nil`, so sessions on other containers miss the message |
+| Queue | Messages waiting for the next long poll | Long-polling clients receive nothing |
 
-## Implementing a custom adapter
+Connection tokens are also stored in Valkey, through a cache that is not replaceable.
+**Valkey is therefore required even if you replace the queue and pub/sub adapters.**
 
-To back Pipewave with infrastructure other than PostgreSQL, DynamoDB, or Valkey, implement the relevant Go interface from `core/repository` (for `ActiveConnStore` / `PendingMessageRepo`) or from `pkg/pubsub` / `pkg/queue` (for the coordination adapters), and pass your own factory function as `RepositoryFactory`, `PubsubFactory`, or `QueueFactory` in `pipewave.PipewaveConfig`. All three factories are required — passing `nil` for any of them panics at startup.
+The Valkey adapters connect to one primary address with a password and a database index. TLS,
+usernames and cluster mode are not configurable.
+
+## PostgreSQL
+
+This is the recommended repository. Pipewave creates four tables and a `schema_version`
+table in the configured database. `AUTO_MIGRATION` decides what happens at start:
+
+| `AUTO_MIGRATION` | Behaviour |
+|---|---|
+| `true` | Creates or upgrades the schema |
+| `false` | Checks the schema version and panics if it is not current |
+
+See [Compatibility](/docs/reference/compatibility/#database-schema) for upgrading with
+`AUTO_MIGRATION: false`.
+
+## DynamoDB
+
+<Callout type="warn" title="Not ready for use in this release">
+In %GO_VERSION% the DynamoDB repository compares heartbeats in a way that never matches.
+The effects are:
+
+- `CheckOnline` returns `false` and `GetUserSessions` is empty for connected users.
+- Messages sent while a client reconnects are not stored or replayed.
+- `SendToUser` does not reach sessions on other containers, and a push option sends a push
+  even to connected users.
+- Anonymous clients cannot connect.
+
+Use PostgreSQL.
+</Callout>
+
+## Writing your own adapter
+
+A factory is a function that receives the dependency container and returns the adapter. The
+types are in `github.com/pipewave-dev/go-pkg/export/adapters`.
+
+| Factory type | Must return | Interface |
+|---|---|---|
+| `PubsubAdapter` | `pubsub.Adapter` | `pkg/pubsub` |
+| `QueueAdapter` | `queue.Adapter` | `pkg/queue` |
+| `RepositoryAdapter` | `repository.AllRepository` | `core/repository` |
+
+A pub/sub adapter is the smallest one. This one works inside a single process, which is
+enough for tests with one container:
+
+```go title="mempubsub/mempubsub.go"
+// Package mempubsub is an in-process pub/sub adapter for tests.
+package mempubsub
+
+import (
+	"context"
+	"sync"
+
+	"github.com/pipewave-dev/go-pkg/export/adapters"
+	"github.com/pipewave-dev/go-pkg/pkg/pubsub"
+	"github.com/samber/do/v2"
+)
+
+// Factory is passed as PipewaveConfig.PubsubFactory.
+var Factory adapters.PubsubAdapter = func(do.Injector) (pubsub.Adapter, error) {
+	return &adapter{handlers: map[string]map[int]func([]byte){}}, nil
+}
+
+type adapter struct {
+	mu       sync.RWMutex
+	next     int
+	handlers map[string]map[int]func([]byte)
+}
+
+func (a *adapter) Publish(_ context.Context, channel string, message []byte) error {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, handle := range a.handlers[channel] {
+		go handle(message)
+	}
+	return nil
+}
+
+func (a *adapter) Subscribe(channel string, handler func([]byte)) (func(), error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.handlers[channel] == nil {
+		a.handlers[channel] = map[int]func([]byte){}
+	}
+	id := a.next
+	a.next++
+	a.handlers[channel][id] = handler
+	return func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		delete(a.handlers[channel], id)
+	}, nil
+}
+
+func (a *adapter) Healthcheck() error { return nil }
+func (a *adapter) Flush()             {}
+```
+
+A production adapter must also:
+
+- **Deliver to every subscriber of a channel.** All containers subscribe to one shared
+  channel for broadcasts, so a queue that gives each message to one consumer does not work.
+- **Call the handler one message at a time per channel.** The Valkey adapter does this, and
+  it keeps messages between two containers in order. The test adapter above does not.
+- **React to a lost subscription.** Retry, and stop the process if that fails. A container
+  that silently stops receiving looks healthy while its clients miss messages.
+
+A repository implements `AllRepository`: `ActiveConnStore()`, `User()`, `PendingMessage()`,
+`Device()` and `RunMigration()`. Two rules come from how the core uses it. Session lookups
+must leave out rows whose last heartbeat is older than `HEARTBEAT_CUTOFF`, and
+`DeleteUpTo` must keep messages that were stored after the matching `GetAll`.
+
+These interfaces live outside `export/` and may change between releases.
+
+## Related
+
+- [Scaling](/docs/architecture/scaling/)
+- [Configuration](/docs/embedded/configuration/)
+- [Compatibility](/docs/reference/compatibility/)

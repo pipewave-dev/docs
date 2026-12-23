@@ -1,0 +1,403 @@
+---
+title: Write a custom client
+description: Connect to Pipewave from any language with a tested Python codec and client, plus the rules for heartbeats, ACKs, reconnects and long polling.
+---
+
+You can write a Pipewave client in any language that has an HTTP client and a WebSocket
+library. It exchanges a token over HTTP, opens a WebSocket, and sends and receives small
+binary frames. This guide builds a working one in Python in about 150 lines.
+
+For web apps, use the [official SDKs](/docs/sdk/choosing-a-package/) instead. They already
+handle reconnects, fallback and ACKs.
+
+## What a client must do
+
+1. Send `POST /issue-tmp-token` with the user's access token, and get a one-time token.
+2. Open a WebSocket to `/gw?tk=<token>` within 10 seconds.
+3. Send a heartbeat every 30 seconds.
+4. Answer each frame that has an ACK ID.
+5. Reconnect with a growing delay, and with a new one-time token each time.
+
+<Mermaid chart={`
+sequenceDiagram
+    participant C as Your client
+    participant P as Pipewave
+    C->>P: POST /issue-tmp-token (Authorization, X-Pipewave-ID)
+    P-->>C: connToken
+    C->>P: WebSocket /gw?tk=connToken
+    loop Every 30 seconds
+        C->>P: Heartbeat frame
+        P-->>C: Heartbeat frame
+    end
+    C->>P: Message frame with an ID
+    P-->>C: Reply frame with that ID in responseToId
+    P->>C: Message frame with an ACK ID
+    C->>P: ACK frame with the ACK ID as its payload
+`} />
+
+Paths are relative to where Pipewave is mounted: `/issue-tmp-token` on the server image, and
+for example `/pipewave/issue-tmp-token` in an embedded app.
+
+## The frame format
+
+Every WebSocket message is one binary frame:
+
+| Part | Size | Present when |
+|---|---|---|
+| Version and flags | 1 byte. Low 4 bits: version, always `1`. High 4 bits: flags | Always |
+| Message type length | 1 byte | Always |
+| Message type, or a control code if the length is 0 | 1 to 255 bytes, or 1 byte | Always |
+| Message ID | 1 length byte, then text | Flag `0x10` |
+| ID of the message being answered | 1 length byte, then text | Flag `0x20` |
+| ACK ID | 1 length byte, then text | Flag `0x40` |
+| Error text | 2 length bytes, big-endian, then text | Flag `0x80` |
+| Payload | The rest of the frame | Always, may be empty |
+
+There are two control codes: `0xCA` is a heartbeat and `0xCB` is an ACK. The
+[wire protocol reference](/docs/reference/wire-protocol/) has the full rules.
+
+### Codec
+
+This file uses only the Python standard library:
+
+```python title="pipewave_wire.py"
+from dataclasses import dataclass
+
+VERSION = 0x01
+HEARTBEAT = 0xCA
+ACK = 0xCB
+
+
+@dataclass
+class Frame:
+    msg_type: str = ""       # empty for a control frame
+    control: int = 0         # HEARTBEAT or ACK, only when msg_type is empty
+    id: str = ""
+    response_to_id: str = ""
+    ack_id: str = ""
+    error: str = ""
+    binary: bytes = b""
+
+
+def encode(frame: Frame) -> bytes:
+    head = VERSION
+    fields = b""
+    for flag, value, size in (
+        (0x10, frame.id, 1),
+        (0x20, frame.response_to_id, 1),
+        (0x40, frame.ack_id, 1),
+        (0x80, frame.error, 2),
+    ):
+        raw = value.encode()
+        if raw:  # an empty field is left out, and its flag stays 0
+            head |= flag
+            fields += len(raw).to_bytes(size, "big") + raw  # OverflowError if too long
+
+    msg_type = frame.msg_type.encode()
+    kind = len(msg_type).to_bytes(1, "big") + (msg_type or bytes([frame.control]))
+    return bytes([head]) + kind + fields + frame.binary
+
+
+def decode(data: bytes) -> Frame:
+    pos = 0
+
+    def take(count: int) -> bytes:
+        nonlocal pos
+        if pos + count > len(data):
+            raise ValueError("truncated frame")
+        pos += count
+        return data[pos - count : pos]
+
+    def text(size: int) -> str:
+        return take(int.from_bytes(take(size), "big")).decode("utf-8", "replace")
+
+    head = take(1)[0]
+    if head & 0x0F != VERSION:
+        raise ValueError("unsupported wire version")
+
+    frame = Frame()
+    length = take(1)[0]
+    if length:
+        frame.msg_type = take(length).decode("utf-8", "replace")
+    else:
+        frame.control = take(1)[0]  # keep unknown codes, do not raise
+    if head & 0x10:
+        frame.id = text(1)
+    if head & 0x20:
+        frame.response_to_id = text(1)
+    if head & 0x40:
+        frame.ack_id = text(1)
+    if head & 0x80:
+        frame.error = text(2)
+    frame.binary = data[pos:]
+    return frame
+```
+
+### Test the codec first
+
+These frames cover every field. If your codec passes this test, most of the work is done:
+
+```python title="test_wire.py"
+from pipewave_wire import ACK, HEARTBEAT, Frame, decode, encode
+
+CASES = {
+    "0100ca": Frame(control=HEARTBEAT),
+    "0100cb6162": Frame(control=ACK, binary=b"ab"),
+    "110268690141": Frame(msg_type="hi", id="A"),
+    "010668c3a96c6c6f": Frame(msg_type="héllo"),
+    "f10174016901720161000165ff": Frame(
+        msg_type="t", id="i", response_to_id="r", ack_id="a", error="e", binary=b"\xff"
+    ),
+}
+
+for hex_frame, frame in CASES.items():
+    assert encode(frame).hex() == hex_frame
+    assert decode(bytes.fromhex(hex_frame)) == frame
+
+for bad in ("", "01", "0900ca", "0100", "01056869"):
+    try:
+        decode(bytes.fromhex(bad))
+    except ValueError:
+        continue
+    raise AssertionError(f"accepted {bad!r}")
+
+print("ok")
+```
+
+The Go module contains larger sets that all official clients are tested with:
+`docs/wire-vectors-v1.json` for valid frames and `docs/wire-malformed-cases-v1.json` for
+broken ones. The Python codec above passes both.
+
+## A complete client
+
+```bash
+pip install websockets
+```
+
+```python title="client.py"
+import asyncio
+import json
+import random
+import urllib.request
+import uuid
+
+import websockets
+
+from pipewave_wire import ACK, HEARTBEAT, Frame, decode, encode
+
+ENDPOINT = "localhost:8080"  # add the path if Pipewave is mounted under one
+INSTANCE_ID = str(uuid.uuid4())  # keep it for as long as this session should live
+
+
+def access_token() -> str:
+    return "alice"  # your own login, called again for each attempt
+
+
+def connection_token() -> str:
+    global INSTANCE_ID
+    request = urllib.request.Request(
+        f"http://{ENDPOINT}/issue-tmp-token",
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {access_token()}",
+            "X-Pipewave-ID": INSTANCE_ID,
+        },
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        body = json.load(response)
+    # Present only for anonymous users. Send it from now on.
+    INSTANCE_ID = body.get("instanceId", INSTANCE_ID)
+    return body["connToken"]
+
+
+async def heartbeat(ws) -> None:
+    while True:
+        await asyncio.sleep(30)
+        await ws.send(encode(Frame(control=HEARTBEAT)))
+
+
+async def handle(ws, frame: Frame) -> None:
+    if frame.error:
+        print("error for", frame.response_to_id, frame.error)
+    else:
+        print("received", frame.msg_type, frame.binary)
+
+
+async def run_once() -> None:
+    token = await asyncio.to_thread(connection_token)
+    async with websockets.connect(f"ws://{ENDPOINT}/gw?tk={token}", max_size=None) as ws:
+        beat = asyncio.create_task(heartbeat(ws))
+        try:
+            await ws.send(encode(Frame(msg_type="ECHO", id=str(uuid.uuid4()), binary=b"hello")))
+            async for data in ws:
+                frame = decode(data)
+                if frame.ack_id:  # answer first, then process
+                    await ws.send(encode(Frame(control=ACK, binary=frame.ack_id.encode())))
+                if frame.msg_type:
+                    await handle(ws, frame)
+        finally:
+            beat.cancel()
+
+
+async def main() -> None:
+    delay = 1.0
+    while True:
+        started = asyncio.get_running_loop().time()
+        try:
+            await run_once()
+        except (OSError, websockets.WebSocketException) as error:
+            print("connection failed:", error)
+        if asyncio.get_running_loop().time() - started > 30:
+            delay = 1.0  # it was a working connection, so start over
+        await asyncio.sleep(delay * random.uniform(0.5, 1.0))
+        delay = min(delay * 2, 30.0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+`max_size=None` turns off the library's own limit of 1 MiB for incoming messages. Pipewave
+limits messages from the client, but not messages from your backend.
+
+Run it against a [server](/docs/getting-started/quickstart-server/) or an
+[embedded app](/docs/getting-started/quickstart-embedded/). If your backend answers `ECHO`,
+the client prints the reply.
+
+## Rules to follow
+
+### Identity
+
+- **Send `X-Pipewave-ID` with a stable, unique value** for each device or app instance. A
+  second connection with the same user and ID replaces the first one.
+- **Anonymous users get their ID from the server**, as `instanceId` in the token response.
+  Send that value as `X-Pipewave-ID` from then on.
+- **The one-time token works once.** Ask for a new one for each connection attempt.
+
+### Heartbeats
+
+- Send the control frame `01 00 CA` every 30 seconds. Pipewave treats a client as offline
+  after 60 seconds without one, by default. The socket stays open, but the user appears
+  offline and messages from other instances no longer reach them.
+- Pipewave also sends WebSocket ping frames to idle connections, and closes the connection
+  if no pong arrives within 3 seconds. Most libraries answer pings automatically. Check that
+  yours does.
+
+### Messages
+
+- **Send binary messages.** Text messages are ignored.
+- **Give each message a unique ID** if you expect a reply. Pipewave ignores an ID that it has
+  already seen from the same client in the last 2 minutes, without an answer.
+- **Match replies by `responseToId`**, not by order or message type.
+- **Check the error field before the payload.** A failed request comes back with the type you
+  sent, the error text, and an empty payload.
+- **Keep each frame under 1 MiB**, including the header. Pipewave closes the connection with
+  code `1002` for a larger one.
+- **Accept repeated messages.** After a reconnect, a message can arrive twice.
+
+### ACKs
+
+If a frame has an ACK ID, answer with a control frame `0xCB` whose **payload** is that ACK
+ID as text. Do not put it in the frame's ACK ID field. For the ACK ID `ab`, the answer is
+`01 00 CB 61 62`. Send it before you process the message. The backend uses it for
+[`SendToSessionWithAck`](/docs/guides/acknowledgements/).
+
+### Unknown input
+
+Ignore control codes you do not know, and replace invalid UTF-8 instead of failing. Reject
+frames that are cut off or have another version.
+
+## When a connection fails
+
+| What you see | Meaning | What to do |
+|---|---|---|
+| `401` from `/issue-tmp-token` | The access token is missing or was rejected | Refresh the token, then try again |
+| `400` from `/issue-tmp-token` | `X-Pipewave-ID` is missing | Send it |
+| `429` from `/issue-tmp-token` | More than 5 attempts per second from one IP address, by default | Wait, then try again |
+| `401` from `/gw` | The one-time token is wrong, already used or older than 10 seconds | Ask for a new one |
+| The socket opens and closes at once | Your backend's connection hook rejected the client, or the instance is full | Try again with a delay |
+| Close code `1002` | A message that is too large or split into fragments, or another wire version | Fix the client. Do not retry the same frame |
+
+Wait longer after each failure and add a random part, as `client.py` does. Otherwise all
+clients return at the same moment after a restart.
+
+## Long polling
+
+Add long polling only if your users are on networks that block WebSocket. It uses the same
+frames over HTTP:
+
+- `POST /lp` waits up to 30 seconds. `200` returns a [MessagePack](https://msgpack.org/)
+  array in which each item is one frame. `204` means that nothing arrived, so poll again.
+- `POST /lp-send` takes one frame as the request body and answers `202`. Replies arrive
+  through `/lp`.
+- Both need the `Authorization` and `X-Pipewave-ID` headers on every request.
+- Start the next poll within 5 seconds, or the session closes.
+
+```bash
+pip install msgpack
+```
+
+```python title="long_poll.py"
+import threading
+import time
+import urllib.request
+import uuid
+
+import msgpack
+
+from pipewave_wire import ACK, HEARTBEAT, Frame, decode, encode
+
+BASE = "http://localhost:8080"
+HEADERS = {"Authorization": "Bearer alice", "X-Pipewave-ID": str(uuid.uuid4())}
+
+
+def post(path: str, body: bytes = b"") -> tuple[int, bytes]:
+    request = urllib.request.Request(BASE + path, data=body, method="POST", headers=HEADERS)
+    with urllib.request.urlopen(request, timeout=45) as response:  # a poll takes up to 30 s
+        return response.status, response.read()
+
+
+def send(frame: Frame) -> None:
+    post("/lp-send", encode(frame))
+
+
+def keep_online() -> None:
+    while True:
+        time.sleep(30)
+        send(Frame(control=HEARTBEAT))
+
+
+post("/issue-tmp-token")  # required for anonymous users: use the returned instanceId
+threading.Thread(target=keep_online, daemon=True).start()
+
+while True:
+    status, body = post("/lp")
+    if status == 204:  # nothing arrived within 30 seconds
+        continue
+    for item in msgpack.unpackb(body):
+        frame = decode(item)
+        if frame.ack_id:
+            send(Frame(control=ACK, binary=frame.ack_id.encode()))
+        if frame.msg_type:
+            print("received", frame.msg_type, frame.binary)
+```
+
+This example stops at the first error. A real client must handle these answers:
+
+| Answer | Meaning | What to do |
+|---|---|---|
+| `404` from `/lp-send` | No poll is active for this session on this instance | Start polling, then send again |
+| `409` from `/lp` | A WebSocket already uses this session | Use the WebSocket, or another ID |
+| `410` | The session was closed | Poll again to start a new one |
+
+Wait for the first poll to start before you send. The heartbeat matters here too: without
+it, the user appears offline after 60 seconds. With more than one Pipewave instance, long
+polling needs [sticky sessions](/docs/guides/sticky-sessions/).
+
+## Related
+
+- [Wire protocol](/docs/reference/wire-protocol/) and
+  [error codes](/docs/reference/error-codes/)
+- [Compatibility](/docs/reference/compatibility/): which releases speak wire version 1
+- [Authentication](/docs/guides/authentication/)
+- [Connection lifecycle](/docs/architecture/connection-lifecycle/)

@@ -1,4 +1,17 @@
 {
   "title": "Documentation",
-  "pages": ["index", "getting-started", "modes", "architecture", "embedded", "server", "sdk", "guides", "reference"]
+  "pages": [
+    "index",
+    "getting-started",
+    "modes",
+    "embedded",
+    "server",
+    "sdk",
+    "guides",
+    "examples",
+    "architecture",
+    "reference",
+    "troubleshooting",
+    "faq"
+  ]
 }

@@ -1,0 +1,416 @@
+---
+title: Push notifications
+description: Send a Firebase Cloud Messaging notification when a user has no open connection, from the service account key to a working web service worker.
+---
+
+Pipewave can send a push notification when a user is not connected. You add `push` to a
+normal send. If the user is online, they get the message over the connection. If not,
+Pipewave sends a notification through Firebase Cloud Messaging (FCM) to every device the
+user has registered.
+
+This guide sets up web push from start to finish. iOS and Android apps use the same backend
+setup and the same [registration endpoint](#register-ios-and-android-devices).
+
+<Callout type="info" title="You need a Firebase project">
+The Firebase parts follow Firebase's documentation as of December 2026 and version 13.5.1 of
+the `firebase` package. Pipewave has no hosted demo for push, so test with your own project.
+</Callout>
+
+## How it works
+
+<Mermaid chart={`
+sequenceDiagram
+    participant B as Browser
+    participant F as Firebase
+    participant P as Pipewave
+    participant Y as Your backend
+    B->>F: getToken() with your VAPID key
+    F-->>B: Device token
+    B->>P: POST /api/v1/devices with the user's access token
+    Note over B,P: Later, the user closes the app
+    Y->>P: SendToUser with push
+    P->>P: No heartbeat from this user for 60 seconds?
+    P->>F: Notification for each registered device
+    F-->>B: The service worker shows it
+`} />
+
+## When Pipewave sends a push
+
+| State of the user | What happens |
+|---|---|
+| Connected | Message over the connection, no push |
+| Disconnected less than about 60 seconds ago | Message [buffered](/docs/architecture/reconnect-replay/) for the reconnect, **no push** |
+| Disconnected for longer | Push only. The message itself is not stored |
+| Tab open, but frozen by the browser | No push while the connection still counts as active |
+| Connected with long polling for more than 60 seconds | Push, and usually the message too. This is a [known problem](/docs/troubleshooting/#a-long-polling-client-shows-as-offline) |
+
+Plan for two consequences:
+
+- **The first minute is a gap.** A user who closes the app and gets a message 20 seconds
+  later receives no push. If they do not come back within that minute, the message is lost.
+- **The push is only a notification.** Store the content in your own database, and load it
+  from your API when the app opens.
+
+The 60 seconds are [`ACTIVE_CONNECTION.HEARTBEAT_CUTOFF`](/docs/embedded/configuration/#active_connection).
+A lower value makes the gap shorter, but also shortens the time in which messages are
+buffered. Keep it at least twice the client's `heartbeatInterval`, which is 30 seconds by
+default, so lower that too.
+
+## Set up Firebase
+
+<Steps>
+<Step>
+
+### Create a service account key
+
+In the [Firebase console](https://console.firebase.google.com/), open your project and go to
+**Settings > Service accounts**. Click **Generate New Private Key** and save the JSON file.
+
+This file lets anyone send notifications as you. Keep it out of Git and container images,
+and mount it as a secret.
+
+</Step>
+<Step>
+
+### Create a VAPID key
+
+Go to **Settings > General > Cloud Messaging**. Under **Web configuration**, open **Web Push
+certificates** and click **Generate Key Pair**. Copy the public key.
+
+</Step>
+<Step>
+
+### Get the web app configuration
+
+Register a web app in the same project if you have none, and copy its configuration object.
+These values and the VAPID public key are not secret.
+
+</Step>
+</Steps>
+
+## Enable push in Pipewave
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+Add `Push` to the configuration:
+
+```go
+Push: &types.PushT{
+	Enabled: true,
+	FCM:     types.PushFCMT{ServiceAccountJSON: "/secrets/fcm-sa.json"},
+},
+```
+
+Check the key right after `pipewave.New`. Without this check, a missing or broken file only
+means that no push is ever sent:
+
+```go
+if v, ok := pw.(interface{ VerifyPushEnabled() error }); ok {
+	if err := v.VerifyPushEnabled(); err != nil {
+		log.Fatalf("push: %v", err)
+	}
+}
+```
+
+Then add the registration endpoint, which embedded mode does not mount for you. Call this
+after `SetFns`:
+
+```go title="devices.go"
+package main
+
+import (
+	pipewave "github.com/pipewave-dev/go-pkg"
+	"github.com/pipewave-dev/go-pkg/export/types"
+	"github.com/pipewave-dev/go-pkg/server/restapi"
+)
+
+// mountDevices adds POST /api/v1/devices and DELETE /api/v1/devices/{token}
+// next to the WebSocket routes.
+func mountDevices(pw pipewave.ModuleDelivery, fns *types.Fns) {
+	devices := restapi.NewDeviceMux(pw.Services(), fns.InspectToken, restapi.DeviceMuxConfig{
+		IPRate:   2,  // requests per second for each client IP
+		IPBurst:  10, // both values must be set: zero rejects every request
+		IPHeader: "", // set to the header your proxy writes, for example "X-Real-IP"
+	})
+	// WsMiddlewares adds CORS, which browsers need on another origin.
+	handler := pw.WsMiddlewares(devices)
+	pw.Mux().Handle("/api/v1/devices", handler)
+	pw.Mux().Handle("/api/v1/devices/", handler)
+}
+```
+
+If `pw.Mux()` is mounted under a path, such as `/pipewave`, these endpoints are under it too.
+
+</Tab>
+<Tab value="Server">
+
+```yaml title="config.yaml"
+PUSH:
+  ENABLED: true
+  FCM:
+    SERVICE_ACCOUNT_JSON: "/secrets/fcm-sa.json"
+```
+
+`SERVICE_ACCOUNT_JSON` is a file path, not the JSON text. Mount the file so that the server
+can read it. The server stops at startup if it cannot use the key.
+
+The registration endpoints are always available on the client port, `8080` by default.
+
+</Tab>
+</Tabs>
+
+Two more requirements for both modes:
+
+- The backend must be able to reach Google over HTTPS.
+- The database needs the `devices` table. It is created by the
+  [migration](/docs/embedded/configuration/#auto_migration). When you upgrade an existing
+  database, start once with `AUTO_MIGRATION: true`.
+
+## Set up the web app
+
+Web push needs HTTPS. `localhost` is allowed for development.
+
+### Add the service worker
+
+Create `firebase-messaging-sw.js` in the root of your site. In Vite and Next.js, that is the
+`public` folder. It must be reachable at `https://your-site/firebase-messaging-sw.js`.
+
+```js title="firebase-messaging-sw.js"
+// This listener must come before the Firebase scripts, or Firebase handles the click first.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  // Firebase stores the message under FCM_MSG. `data` is what your backend sent.
+  const path = event.notification.data?.FCM_MSG?.data?.path ?? '/'
+  const url = new URL(path, self.location.origin)
+  if (url.origin !== self.location.origin) return
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((tabs) => {
+      const open = tabs.find((tab) => tab.url === url.href)
+      return open ? open.focus() : self.clients.openWindow(url.href)
+    }),
+  )
+})
+
+importScripts('https://www.gstatic.com/firebasejs/13.5.1/firebase-app-compat.js')
+importScripts('https://www.gstatic.com/firebasejs/13.5.1/firebase-messaging-compat.js')
+
+firebase.initializeApp({
+  apiKey: '<api key>',
+  projectId: '<project id>',
+  messagingSenderId: '<sender id>',
+  appId: '<app id>',
+})
+
+firebase.messaging()
+```
+
+Firebase shows the notification by itself, because Pipewave always sends a title and body.
+Do not call `showNotification` in `onBackgroundMessage`, or the user sees it twice.
+
+The click listener is needed because Pipewave cannot set Firebase's own link option. Here
+the backend sends a `path` in `data`, and the listener opens it. `FCM_MSG` is an internal
+name in the Firebase SDK, so test the click again when you upgrade Firebase.
+
+### Ask for permission and register the device
+
+```bash
+npm install firebase
+```
+
+```ts title="push.ts"
+import { initializeApp } from 'firebase/app'
+import { deleteToken, getMessaging, getToken, isSupported } from 'firebase/messaging'
+
+const PIPEWAVE = 'https://realtime.example.com' // your backendEndpoint, with the scheme
+const VAPID_KEY = '<public key from Web Push certificates>'
+
+const app = initializeApp({
+  apiKey: '<api key>',
+  projectId: '<project id>',
+  messagingSenderId: '<sender id>',
+  appId: '<app id>',
+})
+
+/** Call this from a click handler. Browsers may ignore or block other permission requests. */
+export async function enablePush(accessToken: string): Promise<boolean> {
+  if (!(await isSupported())) return false
+  if ((await Notification.requestPermission()) !== 'granted') return false
+  await registerDevice(accessToken)
+  return true
+}
+
+/** Call this on every app start. It does nothing until the user has enabled push. */
+export async function refreshPush(accessToken: string): Promise<void> {
+  if (!(await isSupported()) || Notification.permission !== 'granted') return
+  await registerDevice(accessToken)
+}
+
+async function registerDevice(accessToken: string) {
+  const fcmToken = await getToken(getMessaging(app), { vapidKey: VAPID_KEY })
+  const response = await fetch(`${PIPEWAVE}/api/v1/devices`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fcm_token: fcmToken, platform: 'web' }),
+  })
+  if (!response.ok) throw new Error(`Device registration failed: ${response.status}`)
+}
+
+/** Call this on logout, while the access token still works. */
+export async function disablePush(accessToken: string): Promise<void> {
+  if (!(await isSupported()) || Notification.permission !== 'granted') return
+  const messaging = getMessaging(app)
+  const fcmToken = await getToken(messaging, { vapidKey: VAPID_KEY })
+  await fetch(`${PIPEWAVE}/api/v1/devices/${encodeURIComponent(fcmToken)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+  await deleteToken(messaging)
+}
+```
+
+- **Register on every app start.** Device tokens can change, and Pipewave removes devices it
+  has not seen for 30 days.
+- **Unregister on logout.** Otherwise the next person on that browser sees the previous
+  user's notifications. If a different user registers the same device, it moves to that user.
+- **The user comes from the access token**, so `user_id` is not part of the request.
+  Anonymous visitors get `401`.
+- **On another origin**, the page must be allowed in
+  [`CORS`](/docs/embedded/configuration/#cors).
+
+<Callout type="warn" title="getToken is deprecated by Firebase">
+Firebase is replacing device tokens with Firebase installation IDs, from `register()` and
+`onRegistered()`. Pipewave %GO_VERSION% still sends to device tokens. Firebase supports both
+for now and has not announced an end date. Firebase also says that its token field accepts
+installation IDs during the transition, but Pipewave has not been tested that way. Use
+`getToken`, and do not mix it with `register()` in one app: after an app registers with an
+installation ID, its old tokens stop working.
+</Callout>
+
+### iPhone and iPad
+
+Web push needs iOS or iPadOS 16.4 or later, and the user must first add your site to the
+Home Screen and open it from there. A normal Safari tab cannot ask for permission. See
+[Apple's documentation](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers).
+
+## Send a message with a push
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+```go title="notify.go"
+package main
+
+import (
+	"context"
+
+	pipewave "github.com/pipewave-dev/go-pkg"
+	"github.com/pipewave-dev/go-pkg/core/service/push"
+	wsSv "github.com/pipewave-dev/go-pkg/core/service/websocket"
+)
+
+func notifyShipped(ctx context.Context, pw pipewave.ModuleDelivery, userID string, payload []byte) error {
+	aErr := pw.Services().SendToUser(ctx, userID, "ORDER_SHIPPED", payload,
+		wsSv.WithPush(push.PushOption{
+			Title: "Order shipped",
+			Body:  "Order 1234 is on its way",
+			Data:  map[string]string{"path": "/orders/1234"},
+		}))
+	if aErr != nil {
+		return aErr
+	}
+	return nil
+}
+```
+
+</Tab>
+<Tab value="Server">
+
+```bash
+curl http://localhost:8081/api/v1/messages/user \
+  -H "Authorization: Bearer $PIPEWAVE_API_KEY" \
+  -d '{
+    "user_id": "alice",
+    "msg_type": "ORDER_SHIPPED",
+    "payload": "eyJvcmRlciI6MTIzNH0=",
+    "push": {
+      "title": "Order shipped",
+      "body": "Order 1234 is on its way",
+      "data": { "path": "/orders/1234" }
+    }
+  }'
+```
+
+</Tab>
+</Tabs>
+
+A send without `push` never sends a notification. The result tells you nothing about the
+push: errors from Firebase are only logged.
+
+## Test it
+
+1. Open your site, enable push, and allow notifications.
+2. Check that `POST /api/v1/devices` answered `{"registered":true}`.
+3. Close every tab of the site and **wait at least 70 seconds**.
+4. Send the message above. The notification should appear.
+5. Click it. Your site should open at `/orders/1234`.
+
+If nothing appears, see [push notifications do not
+arrive](/docs/troubleshooting/#push-notifications-do-not-arrive).
+
+## Register iOS and Android devices
+
+Get the device token with Firebase's SDK for the platform, and send it to the same endpoint
+with `"platform": "ios"` or `"platform": "android"`. In Go, you can also call
+[`RegisterDevice`](/docs/embedded/module-api/register-device/) from your own endpoint.
+
+## Clean up old devices
+
+Pipewave deletes a device when Firebase reports it as unregistered. Devices that are never
+messaged stay until a cleanup runs. The cleanup removes devices not seen for
+`PUSH.STALE_AFTER`, 30 days by default. Pipewave does not schedule it, so run it once a day:
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+```go
+if aErr := pw.Services().CleanUp(ctx); aErr != nil {
+	slog.Error("pipewave cleanup failed", "error", aErr)
+}
+```
+
+</Tab>
+<Tab value="Server">
+
+```bash
+curl -X POST http://localhost:8081/api/v1/maintenance/cleanup \
+  -H "Authorization: Bearer $PIPEWAVE_API_KEY"
+```
+
+</Tab>
+</Tabs>
+
+## Limits
+
+- Push works only with `SendToUser` and `POST /api/v1/messages/user`. Sends to several
+  users, to one session and to everyone cannot push.
+- It cannot be combined with an ACK. The REST API answers `400` if you set both `push` and
+  `ack_timeout_ms`.
+- Only a title, a body and string data are supported. You cannot set icons, sounds,
+  priority or other options for one platform.
+- The Firebase calls run inside your send, so a slow answer from Google makes that send
+  slower.
+- Firebase limits each Android device to
+  [240 messages per minute and 5,000 per hour](https://firebase.google.com/docs/cloud-messaging/throttling-and-quotas).
+  Use push for things a person should notice, not for every event.
+- With the DynamoDB adapter, users always count as offline, so every send with `push` sends
+  a notification. See [known limits](/docs/troubleshooting/#dynamodb).
+
+## Related
+
+- [Send to user](/docs/embedded/module-api/send-to-user/) and
+  [REST admin API](/docs/server/rest-admin-api/)
+- [Delivery guarantees](/docs/architecture/delivery-guarantees/)
+- Firebase: [web setup](https://firebase.google.com/docs/cloud-messaging/web/get-started) and
+  [migration to installation IDs](https://firebase.google.com/docs/cloud-messaging/migrate/tokens-to-fids)

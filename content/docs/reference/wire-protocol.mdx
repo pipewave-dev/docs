@@ -1,165 +1,331 @@
 ---
-title: "Wire protocol reference"
-description: "Pipewave's WebSocket envelope (wire protocol v1) is a hand-rolled binary frame format — not MessagePack, JSON, or protobuf — designed to be byte-identical across the Go, TypeScript, and Dart implementations."
+title: Wire protocol reference
+description: "Everything a client needs to talk to Pipewave: connection tokens, the WebSocket and long-polling endpoints with status codes, the binary frame layout, heartbeats, acks and test vectors."
 ---
 
-Every message on the Pipewave WebSocket wire is a binary frame in a hand-rolled
-format called wire protocol v1 — deliberately not MessagePack, JSON, or protobuf —
-designed so the Go server, TypeScript SDK, and Dart SDK all produce and accept
-byte-identical frames. This page documents the exact byte layout, the reserved
-control codes, and the current acknowledgment (ACK) framing.
+A Pipewave client gets a connection token over HTTP, opens a WebSocket, and exchanges binary
+frames of a few header bytes plus your payload. This page specifies wire protocol v1
+completely. You need it only if you write your own client or debug at byte level, because
+the [SDKs](/docs/sdk/choosing-a-package/) implement all of it.
+[Custom client](/docs/guides/custom-client/) is the step-by-step version.
 
-Understanding this protocol is not required to use any SDK — it is intended for
-developers implementing a custom client or debugging at the byte level.
+## Endpoints
 
-## Byte layout
+Paths are relative to the address where Pipewave's client listener is reachable: the
+`CLIENT_ADDR` listener in [server mode](/docs/server/overview/), or the path under which you
+mounted `pw.Mux()` in embedded mode.
+
+| Request | Purpose | WebSocket | Long polling |
+|---|---|---|---|
+| `POST /issue-tmp-token` | Check the user, get a connection token | Before every connection | Once at the start |
+| `GET /gw?tk=…` | Open the WebSocket | Yes | |
+| `POST /lp` | Receive messages | | In a loop |
+| `POST /lp-send` | Send one frame | | Per message |
+
+Error bodies on these endpoints are plain text, not JSON. The full error format of the other
+APIs is in [Error codes](/docs/reference/error-codes/).
+
+### Request headers
+
+All three `POST` requests use the same headers. The WebSocket request needs only `tk`.
+
+| Header | Value |
+|---|---|
+| `Authorization` | Required. The server passes it unchanged to `InspectToken`. The SDKs send `Bearer <token>` |
+| `X-Pipewave-ID` | The instance ID, which identifies this client. Signed-in clients choose it. Keep it for as long as the session should be resumable |
+
+An anonymous client also has to send an `Authorization` value that its backend recognises as
+anonymous. It receives its instance ID in the response below, and must send exactly that
+value as `X-Pipewave-ID` from then on. The ID is valid for 6 hours, after which
+`/issue-tmp-token` returns a new one.
+
+### POST /issue-tmp-token
+
+```http
+POST /issue-tmp-token HTTP/1.1
+Authorization: Bearer <access token>
+X-Pipewave-ID: 5f0c2d1e
+```
+
+```json
+{ "connToken": "<token>", "instanceId": "<only for anonymous clients>" }
+```
+
+| Status | Meaning |
+|---|---|
+| `200` | `connToken` is valid for 10 seconds and for one connection |
+| `400` | `X-Pipewave-ID` is missing for a signed-in user |
+| `401` | `Authorization` is missing, or `InspectToken` returned an error. The body is that error's text |
+| `429` | Too many requests from this IP address (`RATE_LIMITER.ISSUE_TOKEN_IP_RATE`) |
+| `500` | The token could not be stored |
+
+The response also sets a cookie, `__pw_uid`. The protocol does not use it.
+
+### GET /gw
+
+Open a WebSocket to `/gw?tk=<connToken>`. There is no subprotocol.
+
+| Result | Meaning |
+|---|---|
+| `101` | Upgraded. Buffered messages, if any, follow immediately |
+| `401` | `tk` is missing, already used or expired. Request a new token |
+| `101`, then the socket closes without a close frame | The connection was rejected by `OnNewConnection`, or the container is at its connection limit |
+
+Rules for the socket:
+
+- Send **binary** messages, one frame per WebSocket message. Text messages are ignored.
+- Do not fragment messages and do not negotiate extensions such as `permessage-deflate`.
+  Fragmented messages are closed with code `1002`.
+- A WebSocket message may be at most 1 MiB (1,048,576 bytes), headers of the Pipewave frame
+  included. Larger ones are closed with code `1002`.
+- Answer WebSocket pings. Libraries and browsers do this automatically.
+
+## Frame layout
+
+Every message in either direction, on both transports, is one frame.
 
 ```
-[0]      version+flags   (1 byte)  — bits 0-3 version, bits 4-7 field presence
-[1]      msgType len     (1 byte)  — 0 = control frame, else UTF-8 byte length
-[2..]    msgType bytes   (or 1 control-code byte when len == 0)
-         id              (1 byte len + bytes)   if flags & 0x10
-         responseToId    (1 byte len + bytes)   if flags & 0x20
-         ackId           (1 byte len + bytes)   if flags & 0x40
-         error           (2 byte len BE + bytes) if flags & 0x80
+[0]      version+flags   (1 byte)  bits 0-3 version, bits 4-7 field presence
+[1]      msgType length  (1 byte)  0 = control frame, else UTF-8 byte length
+[2..]    msgType bytes   (or 1 control-code byte when the length is 0)
+         id              (1 byte length + bytes)    if flags & 0x10
+         responseToId    (1 byte length + bytes)    if flags & 0x20
+         ackId           (1 byte length + bytes)    if flags & 0x40
+         error           (2 byte length BE + bytes) if flags & 0x80
          binary          (remainder, may be empty)
 ```
 
-Fields appear in the payload in bit order: `id`, then `responseToId`, then `ackId`,
-then `error`, then `binary`. Each optional field is present in the byte stream if and
-only if its corresponding flag bit is set in byte 0.
-
-Multi-byte lengths (the `error` field's 2-byte length prefix) are big-endian.
-
-`binary` has no length prefix because it is always the last field in the frame — its
-length is simply everything remaining in the frame after the last field that was
-present.
-
-## Byte 0: version + flags
-
-Byte 0 packs the format version into the low nibble and field-presence flags into the
-high nibble:
-
-- Bits 0-3 (low nibble): version. `v1` is `0x1`.
-- Bits 4-7 (high nibble): field-presence flags.
-
-| Flag | Bit mask | Meaning |
+| Byte 0 | Mask | Meaning |
 |---|---|---|
-| `id` | `0x10` | `id` field is present |
-| `responseToId` | `0x20` | `responseToId` field is present |
-| `ackId` | `0x40` | `ackId` field is present |
-| `error` | `0x80` | `error` field is present |
+| Low nibble | `0x0F` | Version, `0x1` |
+| `id` present | `0x10` | |
+| `responseToId` present | `0x20` | |
+| `ackId` present | `0x40` | |
+| `error` present | `0x80` | |
 
-A decoder must reject a frame whose byte-0 low nibble (version) is not a version it
-recognizes. For this spec, only `0x1` is valid; any other version value is a decode
-error.
+Optional fields follow in the order of the table. `binary` has no length: it is whatever is
+left.
 
-## Byte 1 / msgType
+| Field | Direction | Meaning | Max bytes |
+|---|---|---|---|
+| `msgType` | Both | Names the message. See [Message types](/docs/reference/message-types/) | 255 |
+| `id` | Both | From the client: your request ID, used for replies and duplicate detection. From the server: a new UUID | 255 |
+| `responseToId` | Server to client | The `id` of the request that this frame answers. Empty for messages your backend sent on its own | 255 |
+| `ackId` | Server to client | Present if the server wants an [acknowledgement](#acknowledgement) | 255 |
+| `error` | Server to client | Error text. If set, the request failed and `binary` is empty | 65,535 |
+| `binary` | Both | Your payload | See the 1 MiB limit above |
 
-Byte 1 is the `msgType` length:
+The server reads only `msgType`, `id` and `binary` from client frames.
 
-- If byte 1 is `0`, this is a control frame: byte 2 is a single control-code byte
-  (see below) instead of UTF-8 `msgType` bytes.
-- If byte 1 is nonzero, it is the UTF-8 byte length of `msgType` (1–255), and that
-  many bytes follow as the UTF-8-encoded `msgType` string.
+### Example
 
-## Control codes and the ACK frame
+This frame has every field set, with `msgType` `t`, `id` `i`, `responseToId` `r`, `ackId`
+`a`, `error` `e` and the payload `ff`:
 
-Reserved control codes, used only when the `msgType` length is `0`:
+```
+f1 01 74 01 69 01 72 01 61 00 01 65 ff
+```
 
-| Control | Code |
+| Bytes | Meaning |
 |---|---|
-| heartbeat | `0xCA` (202) |
-| ack | `0xCB` (203) |
+| `f1` | Version 1, all four flags set |
+| `01 74` | `msgType`, 1 byte: `t` |
+| `01 69` | `id`: `i` |
+| `01 72` | `responseToId`: `r` |
+| `01 61` | `ackId`: `a` |
+| `00 01 65` | `error`, 2-byte length: `e` |
+| `ff` | `binary` |
 
-A control frame is encoded as `msgType` length `0` followed by one control-code byte.
-A control frame may still be followed by optional fields and/or `binary`, exactly as
-a `msgType` frame would.
+## Control frames
 
-This is the current ACK framing: an acknowledgment is a control frame carrying
-control code `0xCB`, and it carries the acknowledgment's identity through the same
-optional `id` / `responseToId` / `ackId` fields any frame can carry — in particular
-`responseToId` (or `ackId`, depending on direction) ties the ack frame back to the
-original message's `id`. There is no separate ACK-specific envelope on top of this;
-the ACK frame is a normal frame with the control code set and the appropriate
-optional fields populated, using the flag bits above to signal which are present.
+A `msgType` length of `0` marks a control frame. Byte 2 is then a code instead of text.
 
-Application code never has to hand-decode this — client SDKs (`@pipewave/react`,
-`@pipewave/core`, `pipewave_core`) and the Go embedded module API's `...WithAck`
-methods perform the ACK handshake for you.
+| Code | Name | Client sends | Server sends |
+|---|---|---|---|
+| `0xCA` | Heartbeat | Every 30 seconds | As the answer to each heartbeat |
+| `0xCB` | Acknowledgement | For each frame that has an `ackId` | Never |
 
-## Length limits
+Ignore control codes you do not know.
 
-| Field | Max length | Length prefix |
+### Heartbeat
+
+```
+01 00 ca
+```
+
+Send it every 30 seconds on a WebSocket. The server answers with the same three bytes.
+Heartbeats keep the session online: without them, the user counts as offline after
+`ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` (60 seconds by default), and other containers stop
+forwarding messages to the session. WebSocket pings and normal messages do not replace
+heartbeats.
+
+On long polling the SDKs send none, which
+[has side effects](/docs/architecture/long-polling-fallback/#limits-of-long-polling). A
+custom client can send this frame to `/lp-send` every 30 seconds. The answer then arrives in
+the next poll.
+
+### Acknowledgement
+
+When a frame from the server has an `ackId`, answer with a control frame whose **`binary`
+field contains the `ackId`** as UTF-8 bytes. Do not set the `ackId`, `id` or `responseToId`
+fields. The server ignores them in an acknowledgement.
+
+For a frame that asked for an ack with the ID `ab`:
+
+```
+01 00 cb 61 62
+```
+
+| Bytes | Meaning |
+|---|---|
+| `01` | Version 1, **no flags** |
+| `00 cb` | Control frame, acknowledgement |
+| `61 62` | `binary`: the `ackId`, here `ab` |
+
+Real IDs look like `ack_` followed by 18 characters. There is no answer to an ack. The SDKs
+send it as soon as the frame arrives, before your handler runs. Heartbeats and acks count
+towards the rate limit, and the server silently drops those over it.
+
+## Requests and replies
+
+1. Send a frame with a unique `id`, a `msgType` and a payload:
+   `11 02 68 69 01 41` is `msgType` `hi` with `id` `A` and no payload.
+2. If `HandleMessage` returns a result, the reply has `responseToId` equal to your `id`. Its
+   `msgType` is whatever the handler chose, which may differ from the request's.
+3. If it returned nothing, no reply is sent.
+
+| Situation | What the client receives |
+|---|---|
+| The handler returned an error | The request's `msgType`, `responseToId`, and the error text in `error` |
+| Over the rate limit | The same, with `Rate limit exceeded.` |
+| The same `id` was used in the last 2 minutes | Nothing. The message is dropped |
+| `id` is empty | Handled normally, but replies cannot be matched, and duplicates are not detected |
+| The frame cannot be decoded | `msgType` `error`, no `id` or `responseToId`, and `error` set to `Invalid input schema` |
+
+## Long polling
+
+Call `POST /issue-tmp-token` once, ignore its `connToken`, and store `instanceId` if there is
+one. Then send `POST /lp` with the same headers and an empty body, again and again.
+
+| `/lp` status | Meaning | Next step |
 |---|---|---|
-| `msgType` | 255 bytes | 1 byte |
-| `id` | 255 bytes | 1 byte |
-| `responseToId` | 255 bytes | 1 byte |
-| `ackId` | 255 bytes | 1 byte |
-| `error` | 65535 bytes | 2 bytes, big-endian |
-| `binary` | unbounded | none (remainder) |
+| `200` | Messages, `Content-Type: application/x-msgpack` | Handle them, then poll again |
+| `204` | No message within 30 seconds | Poll again |
+| `400` | `X-Pipewave-ID` is missing, or not a valid anonymous ID | Call `/issue-tmp-token` |
+| `401` | `InspectToken` rejected the token | Get a new access token |
+| `409` | A WebSocket with the same session is open on this container | Stop polling, or use another instance ID |
+| `410` | The server closed the session | Poll again. This starts a new session |
+| `500` | `OnNewConnection` rejected the session. The body is its error text. The next poll can still be accepted | Wait before trying again |
 
-## Empty vs. absent
+The body of a `200` is a [MessagePack](https://msgpack.org/) array of 1 to 64 `bin` values.
+Each value is one complete frame. This is the only use of MessagePack in the protocol. The
+two frames `01 00 ca` and `01 02 68 69` arrive as:
 
-The four optional fields `id`, `responseToId`, `ackId`, and `error` use
-empty-string-means-absent semantics: a zero-length value is never transmitted on the
-wire — its flag bit stays clear, exactly as if the field had not been set at all.
-Consequently, an intentionally-empty value and a genuinely-absent value are
-indistinguishable on the wire.
+```
+92 c4 03 01 00 ca c4 04 01 02 68 69
+```
 
-- **Encoding:** if one of these fields' logical value is the empty string, its flag
-  bit must be left clear and no bytes for that field are written.
-- **Decoding:** if a field's flag bit is clear, the decoded value must be the empty
-  string.
+Start the next poll within 5 seconds, or the server closes the session. Allow more than 30
+seconds for a poll to finish.
 
-`binary` is exempt: an empty `binary` is simply zero trailing bytes and is always
-representable.
+To send, `POST` one raw frame to `/lp-send`, with
+`Content-Type: application/octet-stream`. There is no batching in this direction.
 
-## Invalid UTF-8
+| `/lp-send` status | Meaning |
+|---|---|
+| `202` | The frame was processed. A reply, or an error about the frame, arrives through `/lp` |
+| `400` | Empty body, missing ID, or the session uses WebSocket |
+| `401` | `InspectToken` rejected the token |
+| `404` | This container has no polling session for you. Start one with `/lp`, or check [sticky routing](/docs/guides/sticky-sessions/) |
+| `410` | The session is closed. Poll again first |
 
-`msgType`, `id`, `responseToId`, `ackId`, and `error` are declared as UTF-8 byte
-strings, but a decoder must not assume the bytes on the wire are well-formed UTF-8,
-and must not reject a frame solely because one of these fields contains invalid
-UTF-8.
+Keep bodies under 1 MiB. The server cuts longer ones off and still answers `202`, so the
+payload arrives incomplete.
 
-- Decoders must either retain the raw bytes as-is (Go, whose string type is an opaque
-  byte sequence with no UTF-8 validity requirement) or substitute the Unicode
-  replacement character for invalid sequences (TypeScript, Dart, and any language
-  whose string type cannot hold arbitrary bytes).
-- Decoders must not throw, panic, or otherwise fail the decode because of invalid
-  UTF-8 in these fields.
+## Reconnecting
 
-## Decode error rules
+Request a new `connToken` for every connection and reuse the same `X-Pipewave-ID`. The server
+then sends the messages that it
+[stored in the meantime](/docs/architecture/reconnect-replay/). Wait longer after each
+failed attempt, with some randomness.
 
-A decoder must reject a frame under any of these conditions:
+Never use the same user and instance ID for two connections at once. The newer one closes the
+older one.
 
-- The frame is shorter than 2 bytes.
-- The version nibble is not a recognized version.
-- `msgType`, `id`, `responseToId`, or `ackId` byte length exceeds 255.
-- `error` byte length exceeds 65535.
-- The frame is truncated relative to any declared length prefix.
+| Close code | Meaning |
+|---|---|
+| `1002` | Protocol error. The reason text says which one. Do not reconnect without fixing it |
+| None, connection just ends | Any other reason, such as a restart, a missed ping or a rejected session |
 
-A decoder must not reject a control frame merely because its control-code byte is not
-one it recognizes — it must decode the frame successfully and let the application
-layer decide what to do with an unrecognized code. Only `0xCA` and `0xCB` are defined
-today; this rule lets a future addition degrade gracefully on an older decoder.
+## Encoding and decoding rules
 
-## Conformance
+**Empty means absent.** Do not send an empty `id`, `responseToId`, `ackId` or `error`: leave
+the flag clear. A missing field decodes to an empty string.
 
-Every implementation of this wire format (Go, TypeScript, Dart) is tested against a
-shared set of encode/decode conformance vectors and a separate set of malformed/hostile
-input cases, so all three implementations agree byte-for-byte on well-formed frames
-and agree on which malformed frames to reject.
+**A decoder must reject** a frame when:
 
-## Migration and rollout
+- it is shorter than 2 bytes
+- the version nibble is not `0x1`
+- it ends before a declared length is reached, or before the control code
 
-This was a breaking wire-format change from the format the server and clients spoke
-before v1. There is no dual-read support: a given connection speaks exactly one
-version, and there is no negotiation beyond the version nibble in byte 0.
+**An encoder must refuse** a `msgType`, `id`, `responseToId` or `ackId` longer than 255
+bytes, and an `error` longer than 65,535 bytes.
 
-- **Mixed-version fleets are unsupported.** A server and client on different wire
-  versions cannot interoperate on the same connection.
-- **The version nibble is the only negotiation mechanism.** It exists to make a
-  mismatch fail safely, not to negotiate a common version.
-- **Both mismatch directions fail closed, not silently.** An old client talking to a
-  new server (or vice versa) always hits a decode error on the receiving side.
+**A decoder must accept:**
+
+- a field whose flag is set but whose length is 0. It decodes to an empty string
+- an unknown control code
+- invalid UTF-8 in a text field. Keep the bytes, or replace them with U+FFFD
+
+## Test vectors
+
+A correct implementation encodes each frame to exactly these bytes, and decodes them back.
+
+| Frame | Hex |
+|---|---|
+| Heartbeat | `0100ca` |
+| Acknowledgement without a payload | `0100cb` |
+| Acknowledgement with payload `6162` | `0100cb6162` |
+| `msgType` `hi` | `01026869` |
+| `msgType` `hi`, `id` `A` | `110268690141` |
+| `msgType` `hi`, payload `deadbeef` | `01026869deadbeef` |
+| `msgType` `héllo` (6 bytes in UTF-8) | `010668c3a96c6c6f` |
+| All fields, as in the [example](#example) | `f10174016901720161000165ff` |
+
+And these inputs test a decoder:
+
+| Hex | Expected | Why |
+|---|---|---|
+| `01` | Reject | Shorter than 2 bytes |
+| `0900ca` | Reject | Version 9 |
+| `0100` | Reject | Control frame without a code |
+| `010568` | Reject | `msgType` claims 5 bytes, 1 is there |
+| `110174` | Reject | `id` flag set, nothing follows |
+| `810174ffff` | Reject | `error` claims 65,535 bytes. Check before you allocate |
+| `11017400` | Accept | `id` flag set with length 0: empty `id` |
+| `0102fffe` | Accept | Invalid UTF-8 in `msgType` |
+| `010099` | Accept | Unknown control code |
+
+The full files are in the `docs` directory of the
+[Go repository](https://github.com/pipewave-dev/go-pkg): `wire-vectors-v1.json` and
+`wire-malformed-cases-v1.json`. The Go and TypeScript implementations are tested against
+them.
+
+## Versioning
+
+The version nibble is the only version information. There is no negotiation, and a server
+accepts exactly one version. When the server decodes a WebSocket frame with another version,
+it closes the connection with code `1002` and the reason `wire protocol version mismatch`.
+On long polling it drops the frame and answers `202`.
+
+Clients from before v1 used MessagePack maps and cannot talk to a v1 server. Most of their
+frames close the connection as above. A map with a single key starts with the byte `81`, whose
+low nibble happens to be `1`, so it is answered with an `Invalid input schema` error instead.
+[Compatibility](/docs/reference/compatibility/) lists which releases speak which version and
+how to upgrade.
+
+## Related
+
+- [Message types](/docs/reference/message-types/)
+- [Connection lifecycle](/docs/architecture/connection-lifecycle/)
+- [Delivery guarantees](/docs/architecture/delivery-guarantees/)

@@ -1,47 +1,21 @@
 import { notFound } from 'next/navigation';
-import { DocsPage, DocsBody, DocsTitle, DocsDescription } from 'fumadocs-ui/page';
+import { DocsBody, DocsPage } from 'fumadocs-ui/page';
 import type { Metadata } from 'next';
+import { PageHeader } from '@/components/docs/page-header';
+import { buildMetadata } from '@/lib/metadata';
 import { source } from '@/lib/source';
-import { buildMetadata, canonicalUrl } from '@/lib/metadata';
-import { techArticleLd, breadcrumbLd } from '@/lib/structured-data';
 import { getMDXComponents } from '@/mdx-components';
-
-// JSON.stringify does not escape `<`, so a title/description containing a
-// literal `</script>` could prematurely close this script tag when embedded
-// via dangerouslySetInnerHTML. Not currently reachable (frontmatter is
-// hand-authored, not user input), but escaping `<` as its unicode sequence
-// is a standard, zero-cost hardening for inline JSON-LD.
-function serializeLd(data: unknown): string {
-  return JSON.stringify(data).replace(/</g, '\\u003c');
-}
 
 export default async function Page(props: { params: Promise<{ slug?: string[] }> }) {
   const params = await props.params;
   const page = source.getPage(params.slug);
-  if (!page) notFound();
+  if (page?.type !== 'docs') notFound();
 
   const MDX = page.data.body;
 
   return (
     <DocsPage toc={page.data.toc} full={false}>
-      <script
-        type="application/ld+json"
-        dangerouslySetInnerHTML={{
-          __html: serializeLd([
-            techArticleLd({
-              title: page.data.title,
-              description: page.data.description,
-              url: canonicalUrl(page.url),
-            }),
-            breadcrumbLd([
-              { name: 'Docs', url: canonicalUrl('/docs') },
-              { name: page.data.title, url: canonicalUrl(page.url) },
-            ]),
-          ]),
-        }}
-      />
-      <DocsTitle>{page.data.title}</DocsTitle>
-      <DocsDescription>{page.data.description}</DocsDescription>
+      <PageHeader page={page} />
       <DocsBody>
         <MDX components={getMDXComponents()} />
       </DocsBody>
@@ -50,7 +24,11 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
 }
 
 export function generateStaticParams() {
-  return source.generateParams();
+  // API operations have their own route, src/app/docs/server/api/[operation].
+  return source
+    .getPages()
+    .filter((page) => page.type === 'docs')
+    .map((page) => ({ slug: page.slugs }));
 }
 
 export async function generateMetadata(props: {

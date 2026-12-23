@@ -1,4 +1,12 @@
 {
   "title": "Guides",
-  "pages": ["debug-panel", "tutorial-echo", "tutorial-hooks", "tutorial-chat"]
+  "pages": [
+    "authentication",
+    "acknowledgements",
+    "push-notifications",
+    "observability",
+    "sticky-sessions",
+    "debug-panel",
+    "custom-client"
+  ]
 }

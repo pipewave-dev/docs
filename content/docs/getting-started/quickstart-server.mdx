@@ -1,93 +1,545 @@
 ---
 title: "Quickstart: server mode"
-description: Run pipewave-server as a standalone container, connect your backend over signed webhooks and the REST admin API, and point client SDKs at it without writing any Go.
+description: Run pipewave-server in Docker, connect a small Node.js webhook backend and a web page to it, and push a message with the REST API. No Go code needed.
 ---
 
-This quickstart gets `pipewave-server` running as its own container, for teams whose
-backend is not written in Go or who want to scale the messaging layer independently
-from their application servers.
+In this quickstart you run Pipewave as its own container and connect a backend written in
+another language, here Node.js. At the end a web page shows a reply from your backend and
+a message you pushed with the REST API.
 
-You will start the container alongside Valkey and PostgreSQL, register a webhook
-receiver on your backend, and verify a client can connect and exchange messages.
+Writing Go? The [embedded mode quickstart](/docs/getting-started/quickstart-embedded/)
+needs one process less.
 
-> Prerequisites: Docker (for Valkey + Postgres), and a checkout of [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg) to run the binary and the reference backend.
+<Mermaid chart={`graph LR
+  B[Browser] -- "WebSocket, port 8080" --> P[pipewave-server]
+  P -- "signed webhooks" --> A["Your backend, port 9000"]
+  A -- "REST API, port 8081" --> P
+  P --> D[(PostgreSQL)]
+  P --> V[(Valkey)]`} />
 
-## 1. Start dependencies
+## Before you start
+
+You need:
+
+- Docker with Compose v2
+- Node.js 22.12 or newer, for the sample backend and the Vite dev server
+
+You do not need Go. Commands on this page use version placeholders. Replace
+`%GO_VERSION%`, `%SDK_VERSION%` and the tag in `%SERVER_IMAGE%` with the versions from
+[Installation](/docs/getting-started/installation/#find-the-current-versions).
+
+<Steps>
+<Step>
+
+### Create the project
 
 ```bash
-docker compose up -d valkey postgres
+mkdir pipewave-server-quickstart
+cd pipewave-server-quickstart
 ```
 
-> `valkey` is a local build (`build: ./.docker/valkey`), not a pulled image — the first run compiles it, so expect this step to take longer than a plain `docker compose pull` would suggest.
+</Step>
+<Step>
 
-## 2. Run a callback receiver (your backend stand-in)
+### Build the server image
 
-pipewave delivers events to a single callback URL. The repo ships a [minimal stdlib-only receiver](https://github.com/pipewave-dev/go-pkg/tree/main/examples/rest-backend) you can use as a porting reference:
+There is no published image yet. Docker can build one straight from the repository, so
+you do not have to clone it:
 
 ```bash
-go run ./examples/rest-backend -addr :9000
+docker build -t %SERVER_IMAGE% "https://github.com/pipewave-dev/go-pkg.git#%GO_VERSION%"
 ```
 
-## 3. Run pipewave-server
+The first build downloads the Go toolchain and all modules, which takes a few minutes.
 
-```bash
-go run ./cmd/pipewave-server -config server-config.example.yaml
-```
+</Step>
+<Step>
 
-On first boot it:
+### Configure the server
 
-1. generates an Ed25519 signing key file (default `webhook_ed25519.key`, `0600` perms) — **skipped entirely** when `SIGNATURE.MODE: disabled`, in which case no key file is created at all
-2. runs database migrations
-3. runs the callback ping boot check, if `CALLBACKS.PING.ENABLED: true` — a failure here is fatal
+Create `config.yaml`:
 
-It then listens on `:8080` (client) and `:8081` (admin).
+```yaml title="config.yaml"
+INFO:
+  ENV: development
 
-## Minimal configuration
+AUTO_MIGRATION: true # create the tables on first start
 
-The `SERVER:` section lives in the same YAML file(s) as the core config. A minimal starting point:
+ANONYMOUS_INSTANCE:
+  SECRET: dev-only-secret
 
-```yaml
+CORS:
+  ENABLED: true
+  EXACTLY_ORIGINS:
+    - http://localhost:5173
+
+VALKEY:
+  PRIMARY_ADDRESS: valkey:6379
+
+POSTGRES:
+  HOST: postgres
+  PORT: 5432
+  DB_NAME: pipewave
+  USER: pipewave
+  PASSWORD: pipewave
+  SSL_MODE: disable
+
 SERVER:
-  CLIENT_ADDR: ":8080"
-  ADMIN_ADDR: ":8081"
-  API_KEYS: ["change-me"]      # admin API bearer keys
-  REPOSITORY: "postgres"        # postgres | dynamodb
+  API_KEYS:
+    - dev-admin-key # your backend uses this to call the REST API
   AUTH:
-    MODE: "webhook"             # webhook | jwt
+    MODE: webhook # ask your backend who is connecting
   CALLBACKS:
-    BASE_URL: "http://localhost:9000/pipewave/callback"
-    HANDLE_MESSAGE:
-      MODE: "sync"              # sync | forward | disabled
+    BASE_URL: http://host.docker.internal:9000/pipewave/callback
 ```
 
-See [Configuration](/docs/server/configuration/) for every key.
+Create `compose.yaml` next to it:
 
-## 4. Try it
+```yaml title="compose.yaml"
+services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
 
-Fetch the webhook public key from the admin port (your receiver uses this to verify callback signatures):
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pipewave
+      POSTGRES_PASSWORD: pipewave
+      POSTGRES_DB: pipewave
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pipewave -d pipewave"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  pipewave:
+    image: %SERVER_IMAGE%
+    command: ["-config", "config.yaml"]
+    ports:
+      - "8080:8080" # clients connect here
+      - "8081:8081" # REST API, keep this one private
+    volumes:
+      - ./config.yaml:/home/nonroot/config.yaml:ro
+      - pipewave-data:/home/nonroot # keeps the webhook signing key
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      valkey:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pipewave-data:
+```
+
+`host.docker.internal` lets the container call the backend you run on your machine in a
+later step.
+
+</Step>
+<Step>
+
+### Start the server
 
 ```bash
-curl -H "Authorization: Bearer change-me" \
-  http://localhost:8081/api/v1/webhook/public-key
+docker compose up -d
 ```
 
-> With `SIGNATURE.MODE: disabled` this returns **404** `{"error":"webhook signature is disabled"}` — there is no key to fetch, and callbacks arrive unsigned.
+Check that it is healthy:
 
-Send a message to a user (admin port, Bearer auth, base64 payload):
+```bash
+curl http://localhost:8081/healthz
+```
+
+```json
+{"healthy":true}
+```
+
+If you get no answer, wait a few seconds and try again. `docker compose logs pipewave`
+shows why a start failed.
+
+</Step>
+<Step>
+
+### Write the backend
+
+Pipewave calls one URL for every event. The backend checks the signature, then answers by
+event type. This one uses only the Node.js standard library.
+
+Create `backend.mjs`:
+
+```js title="backend.mjs"
+import { createPublicKey, verify } from 'node:crypto'
+import { createServer } from 'node:http'
+
+const ADMIN_URL = 'http://localhost:8081'
+const API_KEY = 'dev-admin-key'
+
+// Pipewave signs every callback with Ed25519. Fetch its public key once.
+let publicKey
+async function getPublicKey() {
+  if (!publicKey) {
+    const res = await fetch(`${ADMIN_URL}/api/v1/webhook/public-key`, {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    })
+    if (!res.ok) throw new Error(`cannot fetch the public key: ${res.status}`)
+    const { public_key_in_base64 } = await res.json()
+    publicKey = createPublicKey({
+      format: 'jwk',
+      key: {
+        kty: 'OKP',
+        crv: 'Ed25519',
+        x: Buffer.from(public_key_in_base64, 'base64').toString('base64url'),
+      },
+    })
+  }
+  return publicKey
+}
+
+function handleEvent(type, data) {
+  switch (type) {
+    // A client connects. Tell Pipewave who it is.
+    case 'inspect_token': {
+      // This demo uses the token as the user id. That is not authentication:
+      // verify a real session or JWT here.
+      const userId = data.token.replace(/^Bearer /, '')
+      if (!userId) return { status: 401, body: { error: 'missing token' } }
+      return { status: 200, body: { user_id: userId, is_anonymous: false } }
+    }
+
+    // A client sent a message. The response goes back to that session.
+    case 'handle_message': {
+      const text = Buffer.from(data.data, 'base64').toString()
+      console.log(`${data.auth.user_id} sent ${data.input_type}: ${text}`)
+      if (data.input_type !== 'ECHO') {
+        return { status: 400, body: { error: 'unknown message type' } }
+      }
+      return { status: 200, body: { output_type: 'ECHO_REPLY', data: data.data } }
+    }
+
+    // on_new_connection and everything else only need a 2xx.
+    default:
+      return { status: 200, body: {} }
+  }
+}
+
+const server = createServer(async (req, res) => {
+  const reply = (status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+  if (req.method !== 'POST' || req.url !== '/pipewave/callback') {
+    return reply(404, { error: 'not found' })
+  }
+
+  try {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const rawBody = Buffer.concat(chunks)
+
+    // The signature covers the raw bytes, so check it before parsing.
+    const signature = Buffer.from(req.headers['x-pipewave-signature'] ?? '', 'base64')
+    if (!verify(null, rawBody, await getPublicKey(), signature)) {
+      return reply(401, { error: 'bad signature' })
+    }
+
+    const { data, meta } = JSON.parse(rawBody)
+    if (Date.now() - meta.sent_at > 5 * 60_000) {
+      return reply(401, { error: 'callback is too old' })
+    }
+
+    const { status, body } = handleEvent(meta.event_type, data)
+    reply(status, body)
+  } catch (error) {
+    console.error(error)
+    reply(500, { error: 'internal error' })
+  }
+})
+
+server.listen(9000, () => console.log('backend listening on http://localhost:9000'))
+```
+
+Run it and leave it running:
+
+```bash
+node backend.mjs
+```
+
+```text
+backend listening on http://localhost:9000
+```
+
+</Step>
+<Step>
+
+### Create the web page
+
+Open another terminal in `pipewave-server-quickstart`.
+
+<Tabs items={['React', 'Vanilla']}>
+<Tab value="React">
+
+<Tabs items={['npm', 'pnpm']}>
+<Tab value="npm">
+
+```bash
+npm create vite@latest web -- --template react-ts --no-interactive
+cd web
+npm install
+npm install @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="pnpm">
+
+```bash
+pnpm create vite@latest web --template react-ts --no-interactive
+cd web
+pnpm install
+pnpm add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+</Tabs>
+
+Replace everything in `web/src/App.tsx`:
+
+```tsx title="web/src/App.tsx"
+import { useState } from 'react'
+import { PipewaveProvider, usePipewave, type PipewaveModuleConfigProps } from '@pipewave/react'
+
+// Keep this outside the component. A new object means a new connection.
+const config: PipewaveModuleConfigProps = {
+  backendEndpoint: 'localhost:8080', // host and port, without http://
+  insecure: true, // use http:// and ws://, for local development only
+  getAccessToken: async () => 'alice', // the demo backend uses this as the user id
+}
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+function Messages() {
+  const [text, setText] = useState('hello')
+  const [lines, setLines] = useState<string[]>([])
+  const addLine = (line: string) => setLines((current) => [...current, line])
+
+  const { status, send } = usePipewave(
+    {
+      ECHO_REPLY: async (data) => addLine(`Reply: ${decoder.decode(data)}`),
+      NOTIFICATION: async (data) => addLine(`Push: ${decoder.decode(data)}`),
+    },
+    {
+      ECHO: async (error) => addLine(`Error: ${error}`),
+    },
+  )
+
+  const sendEcho = async () => {
+    try {
+      await send({ id: crypto.randomUUID(), msgType: 'ECHO', data: encoder.encode(text) })
+    } catch {
+      addLine('Not connected yet')
+    }
+  }
+
+  return (
+    <main>
+      <p>Status: {status}</p>
+      <input value={text} onChange={(event) => setText(event.target.value)} />
+      <button onClick={sendEcho}>Send</button>
+      <ul>
+        {lines.map((line, index) => (
+          <li key={index}>{line}</li>
+        ))}
+      </ul>
+    </main>
+  )
+}
+
+export default function App() {
+  return (
+    <PipewaveProvider config={config}>
+      <Messages />
+    </PipewaveProvider>
+  )
+}
+```
+
+</Tab>
+<Tab value="Vanilla">
+
+<Tabs items={['npm', 'pnpm']}>
+<Tab value="npm">
+
+```bash
+npm create vite@latest web -- --template vanilla-ts --no-interactive
+cd web
+npm install
+npm install @pipewave/vanilla@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="pnpm">
+
+```bash
+pnpm create vite@latest web --template vanilla-ts --no-interactive
+cd web
+pnpm install
+pnpm add @pipewave/vanilla@%SDK_VERSION%
+```
+
+</Tab>
+</Tabs>
+
+Replace everything in `web/src/main.ts`:
+
+```ts title="web/src/main.ts"
+import { createPipewave } from '@pipewave/vanilla'
+
+document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
+  <p>Status: <span id="status">NOT_READY</span></p>
+  <input id="text" value="hello" />
+  <button id="send">Send</button>
+  <ul id="lines"></ul>
+`
+
+const statusText = document.querySelector<HTMLSpanElement>('#status')!
+const input = document.querySelector<HTMLInputElement>('#text')!
+const button = document.querySelector<HTMLButtonElement>('#send')!
+const list = document.querySelector<HTMLUListElement>('#lines')!
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+function addLine(line: string) {
+  const item = document.createElement('li')
+  item.textContent = line
+  list.append(item)
+}
+
+const pw = createPipewave({
+  backendEndpoint: 'localhost:8080', // host and port, without http://
+  insecure: true, // use http:// and ws://, for local development only
+  getAccessToken: async () => 'alice', // the demo backend uses this as the user id
+})
+
+pw.onStatusChange(async (status) => {
+  statusText.textContent = status
+})
+pw.onMessage('ECHO_REPLY', async (data) => addLine(`Reply: ${decoder.decode(data)}`))
+pw.onMessage('NOTIFICATION', async (data) => addLine(`Push: ${decoder.decode(data)}`))
+pw.onError('ECHO', async (error) => addLine(`Error: ${error}`))
+
+button.addEventListener('click', async () => {
+  try {
+    await pw.send({ id: crypto.randomUUID(), msgType: 'ECHO', data: encoder.encode(input.value) })
+  } catch {
+    addLine('Not connected yet')
+  }
+})
+
+pw.connect()
+```
+
+</Tab>
+</Tabs>
+
+Start the dev server with `npm run dev` or `pnpm dev`, then open
+[http://localhost:5173](http://localhost:5173).
+
+</Step>
+<Step>
+
+### Send a message
+
+The page shows `Status: READY`. Click **Send**, and this line appears:
+
+```text
+Reply: hello
+```
+
+The backend terminal shows the message it handled:
+
+```text
+alice sent ECHO: hello
+```
+
+</Step>
+<Step>
+
+### Push with the REST API
+
+Your backend can send at any time through port 8081. Payloads are bytes, so the API takes
+them as base64. In another terminal:
 
 ```bash
 curl -X POST http://localhost:8081/api/v1/messages/user \
-  -H "Authorization: Bearer change-me" \
+  -H "Authorization: Bearer dev-admin-key" \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"UserA","msg_type":"NOTIFICATION","payload":"aGVsbG8="}'
+  -d '{"user_id":"alice","msg_type":"NOTIFICATION","payload":"WW91ciBvcmRlciBoYXMgc2hpcHBlZA=="}'
 ```
 
-Browsers/mobile clients connect to the client port (`:8080`) exactly as in embedded mode — see the [React SDK](/docs/sdk/react/) or [Vanilla SDK](/docs/sdk/vanilla/) reference.
+```json
+{"sent":true}
+```
 
-## Build the container
+The page shows the message at once:
+
+```text
+Push: Your order has shipped
+```
+
+Open the page in a second tab and run `curl` again. Both tabs get the message, because
+you addressed the user and not a connection.
+
+`{"sent":true}` means Pipewave accepted the message. It is the same when nobody is
+connected. To learn whether a client received it, see
+[Acknowledgements](/docs/guides/acknowledgements/).
+
+</Step>
+</Steps>
+
+## If it does not work
+
+| What you see | Cause |
+|---|---|
+| `docker compose up` reports a port in use, or answers come from something else | Another program uses 8080 or 8081. Stop it, or change the left number in `ports` and the matching address in `backend.mjs`, the web page and the `curl` commands. |
+| Browser console shows a CORS error | Vite is not on port 5173. Stop whatever uses that port, or add the new origin to `EXACTLY_ORIGINS` and run `docker compose restart pipewave`. |
+| `POST /issue-tmp-token` returns 401 `authentication failed` | Pipewave cannot reach the backend, or the backend returned a 5xx. Check that `node backend.mjs` is running and look at its output. On Linux, a firewall can block containers from calling port 9000. |
+| `POST /issue-tmp-token` returns 401 `bad signature` | The signing key changed, for example after `docker compose down -v`. Restart the backend so it fetches the new key. |
+| `curl` returns 401 | The key does not match `SERVER.API_KEYS`, or `Bearer ` is missing. |
+| Status is `SUSPEND` | The client gave up because the server or backend was down. Start them and reload the page. |
+
+More symptoms are in [Troubleshooting](/docs/troubleshooting/).
+
+## Before production
+
+- Replace the `inspect_token` answer with real verification, or let Pipewave check your
+  JWTs itself with `AUTH.MODE: jwt`. See [Authentication](/docs/guides/authentication/).
+- Expose only port 8080 to the internet, behind a proxy that adds TLS. Port 8081 can send
+  messages as anyone.
+- Change `API_KEYS` and `ANONYMOUS_INSTANCE.SECRET`. All replicas need the same secret
+  and the same signing key file.
+- Read [Deployment](/docs/server/deployment/) for health checks, metrics and scaling.
+
+## Clean up
+
+Stop the backend and the dev server with <kbd>Ctrl</kbd>+<kbd>C</kbd>, then remove the
+containers and their data:
 
 ```bash
-docker build -t pipewave-server:dev .
+docker compose down -v
 ```
 
-Next: [Webhooks](/docs/server/webhook/) and [Admin REST API](/docs/server/rest-admin-api/).
+## What to read next
+
+<Cards>
+<Card title="Webhooks" href="/docs/server/webhook/">Every event, its payload, retries and failure rules</Card>
+<Card title="REST admin API" href="/docs/server/rest-admin-api/">Send, broadcast, check presence and disconnect</Card>
+<Card title="Server configuration" href="/docs/server/configuration/">All keys and their defaults</Card>
+<Card title="Core concepts" href="/docs/getting-started/concepts/">Users, sessions, and what happens when a client drops</Card>
+</Cards>

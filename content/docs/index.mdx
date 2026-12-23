@@ -1,27 +1,37 @@
 ---
 title: What is Pipewave?
-description: Pipewave is an open-source real-time messaging engine for Go that addresses users rather than connections, with WebSocket transport and automatic long-polling fallback.
+description: Pipewave is an open-source real-time messaging stack with an embeddable Go runtime, a standalone server for any backend language, and shared client SDKs.
 ---
 
-Pipewave is an open-source real-time messaging engine for Go. You send messages to a
-user, and Pipewave delivers them to every session that user has open, across every
-server instance — without sticky sessions.
+Pipewave is an open-source real-time messaging stack: an embeddable Go runtime or a
+standalone server for any backend language, plus shared client SDKs for React, Vue, and
+vanilla JavaScript. Both modes use the same client-facing protocol and session model.
 
-Pipewave is a production-ready realtime stack for **Go backends** and **TypeScript
-frontends** — React, Vue, or no framework at all. It combines binary wire framing,
-targeted multi-instance routing, temporary disconnect buffering, and first-class
-developer tooling.
+Send a message to a user once, and Pipewave delivers it to every session that user has
+open, across every server instance. WebSocket connections need no sticky sessions; only the
+long-polling fallback does when you run several instances. It combines binary wire
+framing, targeted multi-instance routing, temporary disconnect buffering, automatic
+long-polling fallback, and first-class developer tooling.
+
+## Start here
+
+<Cards>
+<Card title="Quickstart: embedded mode" href="/docs/getting-started/quickstart-embedded/">Your backend is in Go. Run Pipewave inside it</Card>
+<Card title="Quickstart: server mode" href="/docs/getting-started/quickstart-server/">Any other language. Run Pipewave as a container</Card>
+<Card title="Choosing a mode" href="/docs/modes/choosing-a-mode/">Compare both, feature by feature</Card>
+<Card title="Installation" href="/docs/getting-started/installation/">Packages, versions and requirements</Card>
+</Cards>
 
 ## Prerequisites
 
 | Requirement | Version | Notes |
 |-------------|---------|-------|
-| **Go** | 1.21+ | Backend runtime |
-| **Node.js** | 18+ | Frontend build toolchain |
-| **React** / **Vue** | 19+ / 3+ | Only for the matching adapter; neither is required |
-| **TypeScript** | 5.0+ | Recommended, not required |
-| **Valkey / Redis** | 7.0+ | PubSub for multi-instance deployments |
-| **PostgreSQL** | 14+ | Connection store and pending-message persistence (or DynamoDB via adapter) |
+| **Go** | 1.25.5+ | Required for embedded mode |
+| **Node.js** | 22.12+ | Frontend build tools, such as Vite 8 |
+| **React** / **Vue** | 17+ / 3+ | Only for the matching adapter; neither is required. |
+| **TypeScript** | 5.7+ | Recommended, not required |
+| **Valkey** | Tested with 8 | Required, also for one instance: pub/sub, long-polling queues and connection tokens |
+| **PostgreSQL** | Tested with 16 | Connection store and pending-message persistence. A DynamoDB adapter exists but is [not ready for use](/docs/architecture/adapters/#dynamodb) |
 
 ## Why Pipewave?
 
@@ -29,6 +39,9 @@ developer tooling.
 - **User-Based Addressing** — Send to users, not connections. All devices receive the message automatically
 - **Resilient Session Lifecycle** — Authenticated sessions can enter `temp_disconnected`, buffer messages briefly, and resume safely
 - **Graceful Handoffs** — Shutdown transitions sessions to `transferring` so reconnecting clients can land on a new container
+- **Push When Offline** — Add a push option to a send, and Pipewave notifies the user through Firebase Cloud Messaging if no session is online
+- **Works With Any Backend** — Go functions in embedded mode; signed webhooks, optional NATS JetStream events and a REST API in server mode
+- **Observable** — Prometheus metrics, OpenTelemetry traces and a health check
 - **Horizontally Scalable** — Holder-aware routing and cross-container ACK resolution reduce unnecessary fan-out
 - **Automatic Resilience** — Server-driven ping/pong liveness, auto-reconnect, and Long Polling fallback
 - **Multiple Frontend Adapters** — React hooks, Vue composables, or a framework-neutral client, all sharing one transport. Dynamic request headers, custom instance IDs, and a React debugger UI
@@ -39,19 +52,22 @@ developer tooling.
 |---------|----------|-----------|------------|--------|
 | **Protocol** | Binary | JSON + Binary | JSON + Protobuf | JSON |
 | **Addressing** | User-based | Connection-based | Channel-based | Channel-based |
-| **Backend Language** | Go | Node.js | Go | Hosted / Multi |
+| **Deployment model** | Go embedded or standalone server | Node.js server | Go server | Hosted / Multi |
 | **Frontend SDK** | React / Vue / Vanilla | Framework-agnostic | Framework-agnostic | Framework-agnostic |
-| **Sticky Sessions** | Not required | Required (default) | Not required | N/A (hosted) |
+| **Sticky Sessions** | Not for WebSocket; for long polling only | Required (default) | Not required | N/A (hosted) |
 | **Long Polling Fallback** | Automatic | Automatic | SockJS option | Automatic |
 | **Self-hosted** | Yes | Yes | Yes | No (SaaS) |
 | **Multiplexed Types** | Built-in | Manual namespaces | Channels | Channels |
 
-Pipewave is ideal when you need **user-based messaging** with a **Go backend**, with
-safer reconnect behavior out of the box.
+Pipewave is ideal when you need **user-based messaging** and safer reconnect behavior
+out of the box — whether your backend embeds the Go runtime or integrates with the
+standalone server from another language.
 
 ## Quick Overview
 
-### Backend (Go)
+These are the main pieces, shortened. The quickstarts have complete programs you can copy.
+
+### Backend (embedded Go)
 
 ```go
 pw := pipewave.New(pipewave.PipewaveConfig{
@@ -85,7 +101,7 @@ const { status, transport, isSuspended, resetRetryCount } = usePipewaveConnectio
 
 | | Link |
 |---|---|
-| **Backend (Go)** | [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg) |
+| **Runtime & server** | [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg) |
 | **Frontend SDK** | [github.com/pipewave-dev/node-client](https://github.com/pipewave-dev/node-client) |
 | **npm — React** | [@pipewave/react](https://www.npmjs.com/package/@pipewave/react) |
 | **npm — Vue** | [@pipewave/vue](https://www.npmjs.com/package/@pipewave/vue) |
@@ -96,7 +112,7 @@ const { status, transport, isSuspended, resetRetryCount } = usePipewaveConnectio
 ## Next Steps
 
 - Read the [Core Concepts](/docs/getting-started/concepts/) to understand how Pipewave works
-- Follow the [Tutorial](/docs/guides/tutorial-echo/) to build a complete chat app end-to-end
+- Follow the [Tutorial](/docs/examples/chat/) to build a complete chat app end-to-end
 - Follow the [Embedded Quickstart](/docs/getting-started/quickstart-embedded/) to set up your Go server
 - Follow the [Server Quickstart](/docs/getting-started/quickstart-server/) to run Pipewave as a standalone service
 - Read the [Architecture](/docs/architecture/overview/) overview for deep technical details

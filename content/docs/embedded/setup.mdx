@@ -1,102 +1,455 @@
 ---
-title: "Setup: NewPipewave and configuration wiring"
-description: Wire Pipewave into a Go backend by constructing a Pipewave instance with NewPipewave, supplying a ConfigStore, and mounting its handler onto your existing http.ServeMux.
+title: "Setup and wiring"
+description: Create a Pipewave instance with pipewave.New, register your callbacks, mount it on a net/http server, add the device, admin and metrics endpoints, and shut it down cleanly.
 ---
 
-Every embedded Pipewave instance implements `delivery.ModuleDelivery`, the interface that exposes message sending, monitoring, health checks, migrations, and shutdown from the value returned by `pipewave.New()`.
+Embedded Pipewave is one value, returned by `pipewave.New`. You give it a configuration and
+three storage factories, register your callbacks with `SetFns`, and serve `pw.Mux()` from
+your own `http.Server`. The same value then sends messages, reports health and shuts down.
 
-This page covers the `NewPipewave` constructor, the `ConfigStore` options for loading
-configuration from YAML or a Go struct, and mounting `pw.Mux()` alongside your other
-routes. For the installation command and a runnable minimal setup, see the
-[embedded mode quickstart](/docs/getting-started/quickstart-embedded/).
+If you want the shortest path to a message in the browser, start with the
+[embedded quickstart](/docs/getting-started/quickstart-embedded/). This page explains every
+part of the wiring and what else you can mount.
+
+## Requirements
+
+- Go 1.25.5 or later, on Linux or macOS. The Valkey adapter does not compile for Windows
+- PostgreSQL for session, pending-message and device records
+- Valkey, used for messages between instances, long-polling queues and connection tokens
+
+```bash
+go get github.com/pipewave-dev/go-pkg@%GO_VERSION%
+```
+
+## A complete server
+
+This program authenticates users, echoes their messages, mounts Pipewave under `/pipewave/`
+next to your own routes, and stops cleanly on `SIGTERM`.
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "errors"
+    "log"
+    "net/http"
+    "os"
+    "os/signal"
+    "strings"
+    "syscall"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwPubsub "github.com/pipewave-dev/go-pkg/export/adapters/pubsub/valkey"
+    pwQueue "github.com/pipewave-dev/go-pkg/export/adapters/queue/valkey"
+    pwRepo "github.com/pipewave-dev/go-pkg/export/adapters/repo/postgresql"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+// demoTokens stands in for your real token check.
+var demoTokens = map[string]string{"token-alice": "alice", "token-bob": "bob"}
+
+func inspectToken(ctx context.Context, token string, headers http.Header) (string, bool, map[string]string, error) {
+    userID, ok := demoTokens[strings.TrimPrefix(token, "Bearer ")]
+    if !ok {
+        return "", false, nil, errors.New("invalid token")
+    }
+    return userID, false, nil, nil
+}
+
+type echoHandler struct{}
+
+func (echoHandler) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (string, []byte, error) {
+    return "ECHO_RESPONSE", data, nil
+}
+
+func main() {
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    defer stop()
+
+    // New connects to PostgreSQL and Valkey. It panics if it cannot.
+    pw := pipewave.New(pipewave.PipewaveConfig{
+        ConfigStore: pipewave.ConfigFromStruct(pwTypes.EnvType{
+            Info:              &pwTypes.InfoT{Env: "development"},
+            AutoMigration:     true,
+            AnonymousInstance: &pwTypes.AnonymousInstanceT{Secret: "change-me"},
+            Cors: &pwTypes.CorsT{
+                Enabled:        true,
+                ExactlyOrigins: []string{"http://localhost:5173"},
+            },
+            Valkey: &pwTypes.ValkeyT{PrimaryAddress: "localhost:6379"},
+            Postgres: &pwTypes.PostgresT{
+                Host: "localhost", Port: 5432, DBName: "pipewave",
+                User: "pipewave", Password: "pipewave", SSLMode: "disable",
+            },
+        }),
+        RepositoryFactory: pwRepo.PostgresRepo,
+        QueueFactory:      pwQueue.QueueValkey,
+        PubsubFactory:     pwPubsub.PubsubValkey,
+    })
+
+    // Register callbacks before the server accepts traffic.
+    pw.SetFns(&pwTypes.Fns{
+        InspectToken:  inspectToken,
+        HandleMessage: echoHandler{},
+    })
+
+    mux := http.NewServeMux()
+    mux.Handle("/pipewave/", http.StripPrefix("/pipewave", pw.Mux()))
+    mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+        if !pw.IsHealthy() {
+            w.WriteHeader(http.StatusServiceUnavailable)
+        }
+    })
+
+    server := &http.Server{
+        Addr:              ":8080",
+        Handler:           mux,
+        ReadHeaderTimeout: 5 * time.Second,
+    }
+    go func() {
+        if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+            log.Printf("http server: %v", err)
+            stop()
+        }
+    }()
+
+    <-ctx.Done()
+
+    // Stop taking new requests, then hand the open sessions over.
+    shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    defer cancel()
+    _ = server.Shutdown(shutdownCtx)
+    pw.Shutdown()
+}
+```
+
+The matching client setting is `backendEndpoint: 'localhost:8080/pipewave'` with
+`insecure: true`. The endpoint never contains a scheme.
+
+### The order matters
+
+<Steps>
+<Step>
+
+**`pipewave.New`** connects to the database and Valkey, checks or creates the schema, and
+starts the worker pool. It returns no error: a nil factory, an invalid configuration, a
+failed connection or an outdated schema panics. It waits up to 30 seconds for PostgreSQL to
+accept connections.
+
+</Step>
+<Step>
+
+**`pw.SetFns`** installs your callbacks. Call it exactly once, before the server starts
+listening. A nil argument or a second call panics.
+
+</Step>
+<Step>
+
+**Register runtime hooks** such as
+[OnCloseRegister](/docs/embedded/module-api/on-close-register/), if you use them.
+
+</Step>
+<Step>
+
+**Serve `pw.Mux()`**. `pw.IsHealthy()` turns true within about half a second of `New`
+returning.
+
+</Step>
+<Step>
+
+**`pw.Shutdown`** after the HTTP server has stopped. See
+[Shutdown](/docs/embedded/module-api/shutdown/).
+
+</Step>
+</Steps>
+
+Create one Pipewave instance per process. The subscription that receives messages from other
+instances is started once per process, so a second `pipewave.New` in the same process would
+not receive any.
+
+## `PipewaveConfig`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `ConfigStore` | `pipewave.ConfigStore` | Yes | From `ConfigFromYAML` or `ConfigFromStruct`. See [Configuration](/docs/embedded/configuration/) |
+| `RepositoryFactory` | `adapters.RepositoryAdapter` | Yes | `pwRepo.PostgresRepo`, from `export/adapters/repo/postgresql` |
+| `QueueFactory` | `adapters.QueueAdapter` | Yes | `pwQueue.QueueValkey`, from `export/adapters/queue/valkey` |
+| `PubsubFactory` | `adapters.PubsubAdapter` | Yes | `pwPubsub.PubsubValkey`, from `export/adapters/pubsub/valkey` |
+| `SlogIns` | `*slog.Logger` | No | Default `slog.Default()`. Pipewave writes its operation logs here. Some log lines always go to `slog.Default()`, so set both if you need every line in one place |
+
+A DynamoDB repository also exists, with
+[limits you should read first](/docs/embedded/configuration/#dynamodb). For writing your own
+factory, see [Adapters](/docs/architecture/adapters/).
+
+## What `pw.Mux()` serves
+
+| Route | Purpose |
+|---|---|
+| `POST /issue-tmp-token` | Checks the user's token and issues a connection token that works once, for 10 seconds |
+| `GET /gw` | WebSocket upgrade, using that connection token |
+| `POST /lp` | Long-polling receive |
+| `POST /lp-send` | Long-polling send |
+
+Any router that accepts an `http.Handler` can mount it. Keep these points in mind:
+
+- **Strip your prefix.** Pipewave matches the paths above exactly, so use `http.StripPrefix`
+  when you mount it below a prefix.
+- **Middleware must allow hijacking.** A middleware that replaces the `http.ResponseWriter`
+  has to support `Hijack` or `Unwrap`, otherwise the WebSocket upgrade fails.
+- **Terminate TLS in front of Pipewave.** WebSocket connections are watched through their file
+  descriptor, which a Go TLS connection does not expose. Use a reverse proxy or load balancer
+  for `https`, not `ListenAndServeTLS`.
+- **`WriteTimeout` above 30 seconds.** A long poll stays open for up to 30 seconds. A shorter
+  `WriteTimeout` on your `http.Server` cuts it off. Leaving it at zero is fine.
+- **Long polling needs sticky routing** when you run several instances. WebSocket does not.
+  See [Sticky sessions](/docs/guides/sticky-sessions/).
+
+## Add the device endpoints
+
+Browsers and apps need an HTTP endpoint to register for
+[push notifications](/docs/guides/push-notifications/). The standalone server mounts it by
+default. In a Go app you mount it yourself on `pw.Mux()`:
+
+```go title="devices.go"
+package app
+
+import (
+    pipewave "github.com/pipewave-dev/go-pkg"
+    "github.com/pipewave-dev/go-pkg/server/restapi"
+)
+
+// MountDevices adds POST /api/v1/devices and DELETE /api/v1/devices/{token}.
+// Pass the same configuration store and InspectToken function you gave to Pipewave.
+func MountDevices(pw pipewave.ModuleDelivery, store pipewave.ConfigStore, inspect restapi.InspectTokenFn) {
+    env := store.Env()
+    devices := restapi.NewDeviceMux(pw.Services(), inspect, restapi.DeviceMuxConfig{
+        IPRate:   env.RateLimiter.DeviceIPRate,
+        IPBurst:  env.RateLimiter.DeviceIPBurst,
+        IPHeader: env.ExtractHeader.IpHeader,
+    })
+
+    // WsMiddlewares adds CORS and the trace ID, which browsers need here.
+    handler := pw.WsMiddlewares(devices)
+    pw.Mux().Handle("/api/v1/devices", handler)
+    pw.Mux().Handle("/api/v1/devices/", handler)
+}
+```
+
+- The caller is the end user. They authenticate with their own token, which goes through your
+  `InspectToken`. Anonymous users get `401`.
+- `IPRate` and `IPBurst` must be set. With zero values every request is answered with `429`.
+- `NewDeviceMux` panics when `inspect` is nil.
+- With Pipewave mounted under a prefix, the routes are below that prefix too, for example
+  `/pipewave/api/v1/devices`.
+
+If you would rather use your own endpoint, call
+[RegisterDevice](/docs/embedded/module-api/register-device/) from it instead.
+
+## Add the admin REST API
+
+`NewAdminMux` gives other services the same [REST API](/docs/server/rest-admin-api/) that the
+standalone server has. It is protected by API keys, so serve it on a port that is not
+public:
+
+```go title="admin.go"
+package app
+
+import (
+    "net/http"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    "github.com/pipewave-dev/go-pkg/server/restapi"
+)
+
+// NewAdminServer serves /api/v1/* behind an API key, plus an open GET /healthz.
+func NewAdminServer(pw pipewave.ModuleDelivery, apiKey string) *http.Server {
+    return &http.Server{
+        Addr:              "127.0.0.1:8081",
+        Handler:           restapi.NewAdminMux(pw, restapi.MuxConfig{APIKeys: []string{apiKey}}),
+        ReadHeaderTimeout: 5 * time.Second,
+    }
+}
+```
+
+| `MuxConfig` field | Type | Notes |
+|---|---|---|
+| `APIKeys` | `[]string` | Accepted bearer tokens. With an empty list every `/api/v1/*` request gets `401` |
+| `ExtraHealthy` | `func() bool` | Optional. `/healthz` answers `200` only when this and `pw.IsHealthy()` are both true |
+| `PublicKey` | `webhook.PublicKeyVerifier` | Webhook signing key of the standalone server. Leave it nil when embedding |
+
+## Serve metrics
+
+With [`METRICS.ENABLED`](/docs/embedded/configuration/#metrics) set, run the Prometheus
+listener in its own goroutine. `ServeMetrics` blocks until `ShutdownMetrics` or `Shutdown`
+is called, and returns nil at once when metrics are disabled:
+
+```go title="metrics.go"
+package app
+
+import (
+    "log/slog"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// StartMetrics logs a listener failure instead of stopping the application.
+func StartMetrics(pw pipewave.ModuleDelivery) {
+    go func() {
+        if err := pw.ServeMetrics(); err != nil {
+            slog.Error("metrics listener stopped", "error", err)
+        }
+    }()
+}
+```
+
+Enabling metrics replaces the process-wide OpenTelemetry `MeterProvider`, in the same way as
+the tracer provider described below. The metric names are in [Observability](/docs/guides/observability/).
+
+## If your application already uses OpenTelemetry
+
+`pipewave.New` installs its own global tracer provider and propagator, even when
+[`OTEL.ENABLED`](/docs/embedded/configuration/#otel) is false. In that case its provider
+discards every span. Call your own `otel.SetTracerProvider` **after** `pipewave.New`, so that
+yours is the one in effect. Spans from Pipewave then go to your exporter as well.
+
+## Check the push credentials at startup
+
+When `PUSH.ENABLED` is true but the Firebase credential file cannot be loaded, `New` still
+succeeds and push stays silently off. The value returned by `New` has a `VerifyPushEnabled`
+method that reports the problem. It is not part of the interface, so reach it with a type
+assertion:
+
+```go title="push.go"
+package app
+
+import (
+    "fmt"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// VerifyPush returns an error when push is enabled but cannot work.
+// It returns nil when push is disabled.
+func VerifyPush(pw pipewave.ModuleDelivery) error {
+    v, ok := pw.(interface{ VerifyPushEnabled() error })
+    if !ok {
+        return nil
+    }
+    if err := v.VerifyPushEnabled(); err != nil {
+        return fmt.Errorf("push notifications: %w", err)
+    }
+    return nil
+}
+```
 
 ## The `ModuleDelivery` interface
 
-`delivery.ModuleDelivery` is the main entry point exposed by Pipewave. It provides access to messaging services, monitoring, health checks, and connection lifecycle hooks.
+`pipewave.New` returns a `pipewave.ModuleDelivery`. Accept this type in your own handlers and
+services.
 
-```go
-type ModuleDelivery interface {
-    SetFns(fns *types.Fns)
+| Method | Use |
+|---|---|
+| `SetFns(fns *types.Fns)` | Install [InspectToken](/docs/embedded/inspect-token/), [HandleMessage](/docs/embedded/handle-message/) and the [lifecycle hooks](/docs/embedded/lifecycle-hooks/) |
+| `Mux() *http.ServeMux` | The client-facing HTTP handler |
+| `WsMiddlewares(h http.Handler) http.Handler` | Adds trace ID and CORS to handlers you mount on `Mux()` |
+| `Services() ExportedServices` | Send, presence, sessions, devices, hooks. Listed below |
+| `Monitoring() business.Monitoring` | [Connection counts and worker pool state](/docs/embedded/module-api/monitoring/) |
+| `IsHealthy() bool` | [Readiness](/docs/embedded/module-api/is-healthy/) |
+| `RunMigration() error` | [Apply schema migrations](/docs/embedded/module-api/run-migration/) |
+| `Shutdown()` | [Graceful stop](/docs/embedded/module-api/shutdown/) |
+| `ServeMetrics() error`, `ShutdownMetrics(ctx context.Context) error` | The metrics listener, see above |
+| `CallbackObserver() any` | Used by the standalone server. You do not need it |
 
-    Mux() *http.ServeMux
-    Services() ExportedServices
-    Monitoring() business.Monitoring
-    IsHealthy() bool
-    RunMigration() error
-    Shutdown()
+### Services
+
+| Task | Methods |
+|---|---|
+| Send to people | [SendToUser](/docs/embedded/module-api/send-to-user/), [SendToUsers](/docs/embedded/module-api/send-to-users/), [SendToSession](/docs/embedded/module-api/send-to-session/) |
+| Broadcast | [SendToAll](/docs/embedded/module-api/send-to-all/), [SendToAuthenticated](/docs/embedded/module-api/send-to-authenticated/), [SendToAnonymous](/docs/embedded/module-api/send-to-anonymous/) |
+| Send and wait for the client | [SendToSessionWithAck](/docs/embedded/module-api/send-to-session-with-ack/), [SendToUserWithAck](/docs/embedded/module-api/send-to-user-with-ack/) |
+| Presence and sessions | [CheckOnline](/docs/embedded/module-api/check-online/), [CheckOnlineMultiple](/docs/embedded/module-api/check-online-multiple/), [GetUserSessions](/docs/embedded/module-api/get-user-sessions/) |
+| Disconnect | [DisconnectSession](/docs/embedded/module-api/disconnect-session/), [DisconnectUser](/docs/embedded/module-api/disconnect-user/) |
+| Push devices | [RegisterDevice](/docs/embedded/module-api/register-device/), [UnregisterDevice](/docs/embedded/module-api/unregister-device/) |
+| Hooks | [OnNewRegister](/docs/embedded/module-api/on-new-register/), [OnCloseRegister](/docs/embedded/module-api/on-close-register/) |
+| Maintenance | [CleanUp](/docs/embedded/module-api/clean-up/) |
+
+All methods are safe to call from several goroutines.
+
+### Which sends wait for a reconnecting client
+
+A session that lost its connection has a short time to come back. Only two methods keep
+messages for it:
+
+| Method | Connected | Reconnecting | Moving off a stopping instance | Offline |
+|---|---|---|---|---|
+| `SendToSession` | Delivered | Kept and replayed | Kept and replayed | Dropped |
+| `SendToUser` | Delivered | Kept and replayed | Dropped | Dropped, or [push](/docs/embedded/module-api/send-to-user/#push-notifications) if you ask for it |
+| `SendToSessionWithAck` | Delivered | Dropped | Kept, returns `acked = false` | Dropped |
+| `SendToUserWithAck` | Delivered | Dropped | Dropped | Dropped |
+| `SendToUsers`, `SendToAuthenticated`, `SendToAll`, `SendToAnonymous` | Delivered | Dropped | Dropped | Dropped |
+
+"Dropped" is not an error. A nil error means Pipewave accepted the message, not that a client
+received it. If a message must never be lost, store it yourself and let clients load what they
+missed. [Delivery guarantees](/docs/architecture/delivery-guarantees/) has the details.
+
+## Errors
+
+Service methods return `aerror.AError`, from
+`github.com/pipewave-dev/go-pkg/shared/aerror`. It is an ordinary `error` with a code:
+
+```go title="errors.go"
+package app
+
+import (
+    "log/slog"
+
+    "github.com/pipewave-dev/go-pkg/shared/aerror"
+)
+
+// Retryable reports whether a failed call may work if you repeat it.
+func Retryable(aErr aerror.AError) bool {
+    if aErr == nil {
+        return false
+    }
+    slog.Warn("pipewave call failed",
+        "code", aErr.ErrorCode().String(), // for example "ErrUnexpectedDatabase"
+        "message", aErr.Error(), // short text, safe to show
+        "cause", aErr.Unwrap()) // the underlying error
+
+    switch aErr.ErrorCode() {
+    case aerror.ErrUnexpectedDatabase, aerror.ErrUnexpectedPubsub:
+        return true
+    default:
+        return false
+    }
 }
 ```
 
-Inside your handler, embed `delivery.ModuleDelivery` to access all capabilities:
+| Code | Returned when |
+|---|---|
+| `ErrUnexpectedDatabase` | PostgreSQL could not run the query |
+| `ErrUnexpectedDynamoDB` | DynamoDB could not run the request |
+| `ErrUnexpectedPubsub` | A broadcast could not be published to Valkey |
+| `ErrValidateRequired`, `ErrValidateOneOf` | An argument of `RegisterDevice` or `UnregisterDevice` is missing or invalid |
+| `ErrUnexpectedBussiness` | One or more steps of `CleanUp` failed |
 
-```go
-type handleMsg struct {
-    i delivery.ModuleDelivery
-}
-```
+The [error code reference](/docs/reference/error-codes/) lists the numeric values.
 
-## Services
+## Running it in production
 
-### Sending
+- **Valkey loss ends the process.** Pipewave restores a lost Valkey subscription, but the third
+  loss or failed attempt since the process started, however far apart they are, makes it send
+  `SIGTERM` to its own process, because it would no longer receive messages from other instances.
+  In embedded mode that is your application. Handle `SIGTERM` as above and let your supervisor restart it.
+- **File descriptors.** Every connection uses one. Raise the limit of the process or container
+  and set [`MAX_CONNECTIONS`](/docs/embedded/configuration/#active_connection) below it.
+- **Scheduled cleanup.** Run [CleanUp](/docs/embedded/module-api/clean-up/) from a periodic job.
 
-| Method | Description |
-|--------|-------------|
-| [SendToAll](/docs/embedded/module-api/send-to-all/) | Send to every connected client |
-| [SendToAuthenticated](/docs/embedded/module-api/send-to-authenticated/) | Send only to authenticated clients |
-| [SendToAnonymous](/docs/embedded/module-api/send-to-anonymous/) | Send to unauthenticated connections |
-| [SendToUser](/docs/embedded/module-api/send-to-user/) | Send to all sessions of a specific user |
-| [SendToSession](/docs/embedded/module-api/send-to-session/) | Send to a specific session (tab/device) |
-| [SendToUsers](/docs/embedded/module-api/send-to-users/) | Send to multiple users at once |
-| [SendToSessionWithAck](/docs/embedded/module-api/send-to-session-with-ack/) | Send to a session and wait for acknowledgment |
-| [SendToUserWithAck](/docs/embedded/module-api/send-to-user-with-ack/) | Send to a user and wait for acknowledgment from any session |
-| [CleanUp](/docs/embedded/module-api/clean-up/) | Clean expired connection and pending-message state |
+## Related
 
-### Connection State
-
-| Method | Description |
-|--------|-------------|
-| [CheckOnline](/docs/embedded/module-api/check-online/) | Check if a user has active connections |
-| [CheckOnlineMultiple](/docs/embedded/module-api/check-online-multiple/) | Check online status of multiple users |
-| [GetUserSessions](/docs/embedded/module-api/get-user-sessions/) | Get holder, transport, and lifecycle metadata for a user's sessions |
-
-### Connection Control
-
-| Method | Description |
-|--------|-------------|
-| [DisconnectSession](/docs/embedded/module-api/disconnect-session/) | Force-disconnect a specific session |
-| [DisconnectUser](/docs/embedded/module-api/disconnect-user/) | Force-disconnect all sessions of a user |
-
-### Lifecycle Hooks
-
-| Method | Description |
-|--------|-------------|
-| [OnNewRegister](/docs/embedded/module-api/on-new-register/) | Register callbacks for new connections |
-| [OnCloseRegister](/docs/embedded/module-api/on-close-register/) | Register callbacks for closed connections |
-
-## Monitoring
-
-| Method | Description |
-|--------|-------------|
-| [InsideActiveConnection](/docs/embedded/module-api/monitoring/#insideactiveconnection) | Connection stats for the current instance |
-| [TotalActiveConnection](/docs/embedded/module-api/monitoring/#totalactiveconnection) | Total authenticated connections across all instances |
-| [WorkerPoolStats](/docs/embedded/module-api/monitoring/#workerpoolstats) | Internal worker pool state |
-
-## Lifecycle
-
-| Method | Description |
-|--------|-------------|
-| [IsHealthy](/docs/embedded/module-api/is-healthy/) | Check if the instance is ready to handle connections |
-| [Shutdown](/docs/embedded/module-api/shutdown/) | Gracefully transfer sessions and shut down Pipewave |
-| [RunMigration](/docs/embedded/module-api/run-migration/) | Apply pending schema migrations explicitly |
-
-## Configuration and mounting
-
-Runtime configuration keys (`INFO.CONTAINER_ID`, `AUTO_MIGRATION`, `ACTIVE_CONNECTION`,
-`PING_CHECKER`, `OTEL.LOG_LEVEL`, and the rest) are documented in full on the
-[Configuration reference](/docs/embedded/configuration/).
-
-For mounting `pw.Mux()` under a sub-path of an existing `http.ServeMux` with
-`http.StripPrefix`, and for the "what's next" links to `InspectToken`,
-`HandleMessage`, and the Module API, see the
-[Mount onto an Existing Server](/docs/getting-started/quickstart-embedded/#mount-onto-an-existing-server)
-section of the embedded mode quickstart.
+- [Configuration](/docs/embedded/configuration/): every key, default and rule
+- [InspectToken](/docs/embedded/inspect-token/) and [HandleMessage](/docs/embedded/handle-message/): the two required callbacks
+- [Examples](/docs/examples/echo/): complete apps with a frontend

@@ -8,11 +8,12 @@ export default function Quickstart() {
         The echo example: a frontend sends a message, a Go backend echoes it back.
         Ports 8080, 29103, and 29104 must be free.
       </p>
-      <div className="mt-10 grid gap-6 sm:grid-cols-2">
+      <div className="mt-10 grid grid-cols-1 gap-6 sm:grid-cols-2">
         <div className="rounded-xl border border-fd-border p-6">
           <h3 className="font-semibold">1. Backend</h3>
           <pre className="mt-3 overflow-x-auto rounded-lg bg-fd-secondary p-4 text-sm">
-            <code>{`cd ./backend
+            <code>{`git clone https://github.com/pipewave-dev/example
+cd example/go-embedded-example/01-echo/backend
 docker compose up -d
 go run .`}</code>
           </pre>
@@ -20,7 +21,8 @@ go run .`}</code>
         <div className="rounded-xl border border-fd-border p-6">
           <h3 className="font-semibold">2. Frontend</h3>
           <pre className="mt-3 overflow-x-auto rounded-lg bg-fd-secondary p-4 text-sm">
-            <code>{`cd ./frontend-react   # or frontend-vue, frontend-vanilla
+            <code>{`cd example/go-embedded-example/01-echo/frontend-react
+# or frontend-vue, frontend-vanilla
 pnpm install
 pnpm dev`}</code>
           </pre>

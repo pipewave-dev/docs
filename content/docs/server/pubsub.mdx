@@ -1,90 +1,203 @@
 ---
-title: "Pubsub callback transport"
-description: pipewave-server can deliver fire-and-forget callback events over a pubsub broker instead of HTTP webhooks, provided the broker acknowledges messages durably rather than at-most-once.
+title: "Pubsub transport"
+description: Receive the asynchronous events of pipewave-server through NATS JetStream instead of webhooks, with consumers in Node.js and Python, stream settings and failure behaviour.
 ---
 
-Server mode can emit its asynchronous, fire-and-forget callback events — the kind that
-must never block the caller — over a pubsub broker instead of an HTTP webhook. This is
-an alternate transport for that one class of event, not a replacement for the
-synchronous webhook callbacks or the REST admin API.
+By default Pipewave posts asynchronous events to your backend as webhooks and keeps the retry queue
+in memory. With the pubsub transport it publishes them to a NATS JetStream stream instead. The
+stream stores events on disk, so your consumer can be down for an hour and still read everything
+that happened, and several independent consumers can read the same events.
 
-The broker must guarantee that a successful publish means the message was durably
-acknowledged; a broker that can only offer at-most-once delivery with no
-acknowledgment, such as plain Redis/Valkey pub/sub, does not qualify as a callback
-transport.
+Only the [asynchronous events](/docs/server/webhook/#asynchronous-events) move:
+`on_new_connection_established`, `on_close_connection`, `on_read_error`, `on_write_error` and
+`message_received`. The synchronous events need an answer, so they stay on HTTP and
+`CALLBACKS.BASE_URL` is still required.
 
-## Scope: Class 2 events only
+## Which transport to use
 
-Pubsub delivers exactly the same [Class 2 asynchronous events](/docs/server/webhook/)
-as the webhook transport does — `on_new_connection_established`,
-`on_close_connection`, `on_read_error`, `on_write_error`, and `message_received` — and
-nothing else. `inspect_token`, `handle_message` (sync mode), and `on_new_connection`
-are Class 1 (synchronous, response-expected) and are never sent over pubsub; they
-always require an HTTP round trip because pipewave blocks on their response.
-
-This pubsub configuration is also a separate, dedicated instance from any internal
-pubsub fanout pipewave uses between its own server nodes — it exists purely to carry
-callback events to your backend.
-
-## The `Publisher` contract
-
-A broker adapter qualifies as a callback transport only if it satisfies this
-contract:
-
-- `Publish(ctx, subject, payload) error` — returning `nil` MUST mean the broker
-  durably acknowledged the message. An adapter that cannot guarantee this — for
-  example Redis/Valkey pub/sub, which is at-most-once with no acknowledgment — does
-  not qualify as a callback transport.
-- `Healthcheck() error` — `nil` means healthy; a broker health failure surfaces
-  through `/healthz` the same way a webhook backend failure does.
-
-## How delivery works
-
-Emitting an event never blocks the caller — it is enqueued into a fixed 1024-entry
-buffered channel and delivered by a separate goroutine, matching the webhook async
-dispatcher's backpressure behavior. If that queue is full, the event is dropped with a
-rate-limited warning log rather than blocking the WebSocket hot path that called it.
-
-Unlike the webhook async dispatcher, the pubsub transport does **not** retry
-in-memory on publish failure — durability and redelivery become the broker's
-responsibility once `Publish` is called. Each publish is bounded by a fixed 5-second
-timeout.
-
-## Message shape
-
-Pubsub reuses the exact same JSON envelope as webhooks — `{"data": ..., "meta": {
-"sent_at", "id", "event_type" }}`, see [Webhooks](/docs/server/webhook/) for the full
-shape and per-event `data` payloads. There is no separate pubsub-specific schema:
-your subscriber decodes the same envelope a webhook receiver would.
-
-Each event publishes to a subject formed as `<subject_prefix>.<event_type>` — for
-example, with the default prefix, `on_close_connection` publishes to
-`pipewave.events.on_close_connection`.
-
-## Configuration
-
-Pubsub is configured under `SERVER.CALLBACKS`, alongside the webhook settings from
-[Configuration](/docs/server/configuration/):
-
-| Key | Default | Meaning |
+| | Webhook (default) | Pubsub |
 | --- | --- | --- |
-| `CALLBACKS.TRANSPORT` | `webhook` | `webhook` or `pubsub` — selects the Class 2 delivery transport |
-| `CALLBACKS.PUBSUB.DRIVER` | `natsjs` | only `natsjs` is currently supported |
-| `CALLBACKS.PUBSUB.URL` | — (required when `TRANSPORT: pubsub`) | broker connection URL |
-| `CALLBACKS.PUBSUB.STREAM` | `PIPEWAVE_EVENTS` | JetStream stream name |
-| `CALLBACKS.PUBSUB.SUBJECT_PREFIX` | `pipewave.events` | prefix each event is published under |
+| Extra infrastructure | None | NATS with JetStream |
+| Consumer is down | Up to 6 attempts over about 13 minutes, then lost | Events wait in the stream |
+| Consumers | One URL | Any number, each at its own pace |
+| Pipewave restarts | Queued events can be lost | Published events are safe |
+| Broker is down | n/a | Events are lost and `/healthz` returns 503 |
+| Signature | Ed25519 | None, access is controlled by NATS |
+
+NATS JetStream is the only supported driver. A broker without durable acknowledgements, such as
+Valkey pub/sub, cannot be used.
+
+## Set it up
+
+Start a NATS server with JetStream enabled:
+
+```bash
+docker run -d --name nats -p 4222:4222 nats:2.11-alpine -js
+```
+
+Then select the transport:
 
 ```yaml
 SERVER:
   CALLBACKS:
+    BASE_URL: "http://backend:9000/pipewave/callback" # synchronous events
     TRANSPORT: "pubsub"
     PUBSUB:
-      DRIVER: "natsjs"
-      URL: "nats://localhost:4222"
-      STREAM: "PIPEWAVE_EVENTS"
-      SUBJECT_PREFIX: "pipewave.events"
+      URL: "nats://nats:4222"
 ```
 
-The webhook signing and Class 1 synchronous callback settings (`SIGNATURE`,
-`SYNC_TIMEOUT`, `HANDLE_MESSAGE`, `BREAKER`, and so on) still apply unchanged — pubsub
-only replaces how Class 2 events are delivered, not the rest of the callback system.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `TRANSPORT` | `webhook` | `webhook` or `pubsub` |
+| `PUBSUB.DRIVER` | `natsjs` | The only accepted value |
+| `PUBSUB.URL` | none, required | NATS URL. Credentials can be part of it: `nats://user:password@host:4222` |
+| `PUBSUB.STREAM` | `PIPEWAVE_EVENTS` | JetStream stream name |
+| `PUBSUB.SUBJECT_PREFIX` | `pipewave.events` | First part of every subject |
+
+At startup the server creates the stream, or updates it when it exists, with file storage and the
+subject `<SUBJECT_PREFIX>.>`. If NATS cannot be reached at that moment, the server exits.
+
+## Message format
+
+Each event goes to `<SUBJECT_PREFIX>.<event_type>`, for example
+`pipewave.events.on_close_connection`. The body is the same [envelope](/docs/server/webhook/#envelope)
+that webhooks use, so parsing code works for both transports:
+
+```json title="pipewave.events.on_close_connection"
+{
+  "data": {
+    "auth": { "user_id": "alice", "instance_id": "tab-1", "metadata": { "plan": "free" } }
+  },
+  "meta": {
+    "sent_at": 1797930768794,
+    "id": "cb_473NV3_iinEqRHfyFZDfx",
+    "event_type": "on_close_connection"
+  }
+}
+```
+
+- The `Nats-Msg-Id` header is `meta.id`.
+- Messages are **not signed**. Limit who can publish to the subject with NATS accounts and
+  permissions, and use TLS outside a trusted network.
+
+## Consume the events
+
+Start the server once first, so that the stream exists.
+
+<Tabs items={['Node.js', 'Python']}>
+<Tab value="Node.js">
+
+```bash
+npm install @nats-io/transport-node @nats-io/jetstream
+```
+
+```js title="consumer.mjs"
+import { connect } from '@nats-io/transport-node';
+import { AckPolicy, jetstream, jetstreamManager } from '@nats-io/jetstream';
+
+const nc = await connect({ servers: process.env.NATS_URL ?? 'nats://localhost:4222' });
+
+// Creates the durable consumer on first run and reuses it afterwards.
+const jsm = await jetstreamManager(nc);
+await jsm.consumers.add('PIPEWAVE_EVENTS', {
+  durable_name: 'my-backend',
+  ack_policy: AckPolicy.Explicit,
+  filter_subject: 'pipewave.events.>',
+});
+
+const consumer = await jetstream(nc).consumers.get('PIPEWAVE_EVENTS', 'my-backend');
+for await (const msg of await consumer.consume()) {
+  try {
+    const { data, meta } = msg.json();
+    // Deduplicate on meta.id before you apply side effects.
+    console.log(meta.event_type, meta.id, JSON.stringify(data));
+    msg.ack();
+  } catch (error) {
+    console.error('processing failed, redelivering in 5s', error);
+    msg.nak(5000);
+  }
+}
+```
+
+</Tab>
+<Tab value="Python">
+
+```bash
+pip install nats-py
+```
+
+```python title="consumer.py"
+import asyncio
+import json
+import os
+
+import nats
+
+
+async def main():
+    nc = await nats.connect(os.environ.get("NATS_URL", "nats://localhost:4222"))
+    js = nc.jetstream()
+
+    async def on_event(msg):
+        envelope = json.loads(msg.data)
+        meta = envelope["meta"]
+        # Deduplicate on meta["id"] before you apply side effects.
+        print(meta["event_type"], meta["id"], envelope["data"], flush=True)
+        await msg.ack()
+
+    await js.subscribe(
+        "pipewave.events.>",
+        stream="PIPEWAVE_EVENTS",
+        durable="my-python-backend",
+        cb=on_event,
+        manual_ack=True,
+    )
+    await asyncio.Event().wait()
+
+
+asyncio.run(main())
+```
+
+</Tab>
+</Tabs>
+
+A durable consumer keeps its position, so after a restart it continues where it stopped. JetStream
+delivers a message again until you acknowledge it: deduplicate on `meta.id`. To read one kind of
+event only, set the filter to its subject, such as `pipewave.events.message_received`.
+
+## Limit the size of the stream
+
+The stream has no age or size limit, so it grows until the disk is full. The server also writes its
+own stream settings at **every start**, which resets a `max_age` that you set by hand.
+
+Purge old messages on a schedule instead, for example with the `nats` CLI:
+
+```bash
+nats stream purge PIPEWAVE_EVENTS --keep 100000 --force
+```
+
+A storage quota on the NATS account protects the disk too, but once it is reached NATS refuses new
+events and they are lost.
+
+The same reset applies to the number of replicas, so a clustered NATS setup cannot rely on a
+replica count set by hand.
+
+## When something fails
+
+| Situation | What happens |
+| --- | --- |
+| Your consumer is down | Nothing is lost. It catches up when it returns |
+| A publish fails or takes longer than 5 s | The event is **lost**. The server does not retry, and logs `publish failed` |
+| More than 1024 events wait to be published | New events are dropped and counted in `pipewave_callback_dropped_total` |
+| NATS is unreachable at startup | The server exits |
+| NATS goes away for less than about 2 minutes | `/healthz` returns 503 until the connection is back |
+| NATS stays away for longer | The client gives up reconnecting. `/healthz` stays at 503 until you **restart Pipewave** |
+
+Pubsub protects you from an outage of your consumer, not from an outage of the broker. Alert on a
+`/healthz` that stays at 503, and restart the server once NATS is back.
+
+## Related
+
+- [Webhooks](/docs/server/webhook/) for payloads and synchronous events
+- [Configuration](/docs/server/configuration/)
+- [Observability](/docs/guides/observability/) for the callback metrics

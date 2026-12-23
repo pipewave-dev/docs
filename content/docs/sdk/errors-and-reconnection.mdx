@@ -1,0 +1,404 @@
+---
+title: Errors and reconnection
+description: "What the Pipewave client does when the network, token or backend fails, a reconnect banner for React, Vue and vanilla, and how to handle send errors."
+---
+
+The client reconnects by itself after a short network drop. If the backend cannot be
+reached when it tries, the client stops, sets its status to `SUSPEND`, and waits for you to
+call `resetRetryCount()`. Every app therefore needs a small component that makes that call.
+This page starts with one you can copy, then explains each failure.
+
+## Recommended reconnect UI
+
+The banner shows when the connection is down, tries again every 5 to 10 seconds and
+whenever the browser comes back online, and has a button for people who do not want to
+wait.
+
+<Tabs items={['React', 'Vue', 'Vanilla']}>
+<Tab value="React">
+
+```tsx title="ConnectionBanner.tsx"
+import { useEffect } from 'react'
+import { usePipewaveConnectionInfo } from '@pipewave/react'
+
+export function ConnectionBanner() {
+  const { isConnected, isSuspended, resetRetryCount } = usePipewaveConnectionInfo()
+
+  useEffect(() => {
+    // resetRetryCount does nothing unless the client is suspended,
+    // so it is safe to call on a timer.
+    const retry = () => resetRetryCount()
+    const timer = setInterval(retry, 5000 + Math.random() * 5000)
+    window.addEventListener('online', retry)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('online', retry)
+    }
+  }, [resetRetryCount])
+
+  if (isConnected) return null
+
+  return (
+    <div role="status">
+      {isSuspended ? 'Connection lost. Trying again soon.' : 'Connecting…'}
+      {isSuspended && <button onClick={resetRetryCount}>Retry now</button>}
+    </div>
+  )
+}
+```
+
+Render it directly inside the provider, outside your router:
+
+```tsx title="App.tsx"
+import type { ReactNode } from 'react'
+import { PipewaveProvider } from '@pipewave/react'
+import { ConnectionBanner } from './ConnectionBanner'
+
+const config = {
+  backendEndpoint: 'api.example.com/pipewave',
+  getAccessToken: async () => localStorage.getItem('token') ?? '',
+}
+
+export function App({ children }: { children: ReactNode }) {
+  return (
+    <PipewaveProvider config={config}>
+      <ConnectionBanner />
+      {children}
+    </PipewaveProvider>
+  )
+}
+```
+
+</Tab>
+<Tab value="Vue">
+
+```vue title="ConnectionBanner.vue"
+<script setup lang="ts">
+import { onMounted, onUnmounted } from 'vue'
+import { usePipewaveConnectionInfo } from '@pipewave/vue'
+
+const { isConnected, isSuspended, resetRetryCount } = usePipewaveConnectionInfo()
+
+// resetRetryCount does nothing unless the client is suspended,
+// so it is safe to call on a timer.
+const retry = () => resetRetryCount()
+let timer: ReturnType<typeof setInterval> | undefined
+
+onMounted(() => {
+  timer = setInterval(retry, 5000 + Math.random() * 5000)
+  window.addEventListener('online', retry)
+})
+
+onUnmounted(() => {
+  clearInterval(timer)
+  window.removeEventListener('online', retry)
+})
+</script>
+
+<template>
+  <div v-if="!isConnected" role="status">
+    {{ isSuspended ? 'Connection lost. Trying again soon.' : 'Connecting…' }}
+    <button v-if="isSuspended" @click="retry">Retry now</button>
+  </div>
+</template>
+```
+
+Render it in `App.vue`, outside `<RouterView>`:
+
+```vue title="App.vue"
+<script setup lang="ts">
+import ConnectionBanner from './ConnectionBanner.vue'
+</script>
+
+<template>
+  <ConnectionBanner />
+  <RouterView />
+</template>
+```
+
+</Tab>
+<Tab value="Vanilla">
+
+```ts title="connection-banner.ts"
+import type { PipewaveClient } from '@pipewave/vanilla'
+
+export function mountConnectionBanner(pw: PipewaveClient, parent: HTMLElement) {
+  const banner = document.createElement('div')
+  banner.setAttribute('role', 'status')
+  const text = document.createElement('span')
+  const button = document.createElement('button')
+  button.textContent = 'Retry now'
+  banner.append(text, button)
+  parent.prepend(banner)
+
+  const render = (status: string) => {
+    const suspended = status === 'SUSPEND'
+    banner.hidden = status === 'READY'
+    button.hidden = !suspended
+    text.textContent = suspended ? 'Connection lost. Trying again soon.' : 'Connecting…'
+  }
+
+  // resetRetryCount does nothing unless the client is suspended,
+  // so it is safe to call on a timer.
+  const retry = () => pw.resetRetryCount()
+  const timer = setInterval(retry, 5000 + Math.random() * 5000)
+  window.addEventListener('online', retry)
+  button.addEventListener('click', retry)
+
+  const offStatus = pw.onStatusChange(async (status) => render(status))
+  render(pw.getStatus())
+  pw.connect()
+
+  return function unmount() {
+    clearInterval(timer)
+    window.removeEventListener('online', retry)
+    offStatus()
+    banner.remove()
+    pw.disconnect()
+  }
+}
+```
+
+Call it once at startup, with a client from
+[`createPipewave`](/docs/sdk/vanilla/#quick-start). It also opens the connection.
+
+</Tab>
+</Tabs>
+
+Three details matter if you change this code:
+
+- **Keep it mounted for the whole session.** It holds a reference to the connection. If the
+  last reference goes away while the client is retrying or suspended, the next `connect()`
+  starts a second attempt, and the two sockets keep replacing each other.
+- **Use a repeating timer.** A failed retry can move the status from `SUSPEND` to
+  `NOT_READY` and back so quickly that React and Vue see no change. An effect that waits
+  for a status change would try only once.
+- **Keep the random part.** It spreads out the retries when many clients lose the backend at
+  the same moment. The backend also limits connection attempts for each IP address, to 5
+  per second with bursts of 20 by default.
+
+## Connection states
+
+<Mermaid chart={`
+stateDiagram-v2
+    [*] --> NOT_READY
+    NOT_READY --> READY: connected
+    READY --> NOT_READY: connection lost
+    NOT_READY --> NOT_READY: retry
+    NOT_READY --> SUSPEND: retries used up, or HTTP request failed
+    SUSPEND --> NOT_READY: resetRetryCount()
+`} />
+
+| Status | What to show | What the client is doing |
+|---|---|---|
+| `NOT_READY` | "Connecting", send disabled | Connecting, waiting for the next retry, or not started |
+| `READY` | Nothing | Connected |
+| `SUSPEND` | "Connection lost" and a retry button | Nothing. It waits for `resetRetryCount()` |
+
+`WsStatus` also has `RECONNECTING` and `ERROR`, but the client does not report them through
+`onStatusChange` when it starts an attempt. `isReconnecting` in React and Vue therefore
+stays `false` in %SDK_VERSION%. Treat `NOT_READY` as "connecting".
+
+## What happens for each failure
+
+| Failure | What the client does | What you do |
+|---|---|---|
+| The WebSocket closes and the backend is reachable | Retries after `initialRetryDelay`, usually with success | Nothing |
+| The WebSocket keeps failing to open | Retries until `maxRetry`, then suspends, or falls back to [long polling](#long-polling) | `resetRetryCount()` |
+| `POST /issue-tmp-token` fails: offline, backend down, `401`, `429` | Skips the remaining retries and suspends, or falls back | `resetRetryCount()` |
+| `getAccessToken` rejects | Same as the row above | Fix the session, then `resetRetryCount()` |
+| Any failed long poll, even a single `502` | Suspends at once | `resetRetryCount()` |
+| Long polling gets `409` because a WebSocket has the same session | Stops polling with status `NOT_READY` and calls `onError` (`onConnectionError` in vanilla and core) | `reconnect()` |
+
+The second and third rows explain why a short backend restart suspends most clients. The
+socket closes, the client waits one second, and its token request fails because the backend
+is still starting.
+
+The client sends heartbeats but does not check for answers. When a network path dies
+silently, the status changes only after the browser itself closes the socket.
+
+### Retry settings
+
+The [`retry` option](/docs/sdk/core/#retry-settings) controls how often the client tries to
+open a WebSocket. With the default values and a backend that accepts HTTP requests but
+refuses WebSocket connections:
+
+| Attempt | Starts after |
+|---|---|
+| 1 | immediately |
+| 2 | 1 second |
+| 3 | 2 more seconds |
+| Gives up | when attempt 3 fails |
+
+A higher `maxRetry` helps only with this kind of failure. It does not help when the token
+request fails, so you still need the banner.
+
+## resetRetryCount or reconnect
+
+| | `resetRetryCount()` | `reconnect()` |
+|---|---|---|
+| Use it when | The status is `SUSPEND` | The status is `READY` and you want a new connection, for example after the user's token changed |
+| In other states | Does nothing | Can leave two connections that replace each other in a loop |
+| From `SUSPEND` | Recovers | Does not recover. The socket may open, but the status stays `SUSPEND` and `send()` keeps rejecting |
+
+So a retry button must call `resetRetryCount()`. The one exception for `reconnect()` is the
+`409` case in the table above.
+
+`onMaxRetry` passes your callback a function that is also called `resetRetryCount`. It
+skips the status check, so a double click opens two connections. Use the one from the hook
+or the client.
+
+## Expired tokens
+
+The client calls `getAccessToken` for each connection attempt, so refresh the token there.
+A rejected token and an unreachable backend both end in `SUSPEND`, without a reason. Your
+own code is the place to tell them apart:
+
+```ts title="access-token.ts"
+export interface Session {
+  accessToken: string
+  expiresAt: number // ms since epoch
+}
+
+export function createGetAccessToken(
+  session: Session,
+  refresh: () => Promise<Response>,
+  onSignedOut: () => void,
+) {
+  let current = session
+
+  return async function getAccessToken(): Promise<string> {
+    if (current.expiresAt - Date.now() > 30_000) return current.accessToken
+
+    const response = await refresh()
+    if (response.status === 401) onSignedOut()
+    if (!response.ok) throw new Error(`Token refresh failed: ${response.status}`)
+
+    current = (await response.json()) as Session
+    return current.accessToken
+  }
+}
+```
+
+An open WebSocket is not affected when its token expires, because the backend checks the
+token only while connecting. On long polling, the backend checks it for every request.
+See [authentication](/docs/guides/authentication/).
+
+## Long polling
+
+With `enableLongPollingFallback` on, which is the default, a client that cannot open a
+WebSocket switches to long polling. This happens only if no WebSocket has opened since the
+page loaded.
+
+- **The choice lasts for the tab.** Once long polling has worked, reloads and `reconnect()`
+  stay on it.
+- **An outage at page load has the same effect.** If the backend is down when the page
+  loads, the client switches to long polling and suspends. When you recover it with
+  `resetRetryCount()`, it connects with long polling, even if WebSocket would work by then.
+- **There are no retries.** Any failed poll suspends the client. The banner handles this.
+- **`READY` can appear briefly.** The status becomes `READY` when polling starts, before
+  the first request succeeds, so the banner may flicker during an outage.
+- **The user can look offline.** Only WebSocket heartbeats refresh a session's last-seen
+  time. After `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF` (60 seconds by default), online checks
+  no longer count a long-polling session, and with several backend instances, messages sent
+  from another instance can miss it.
+
+To return a tab to WebSocket, clear the stored choice and reload:
+
+```ts
+export function returnToWebSocket() {
+  sessionStorage.removeItem('PIPEWAVE_TRANSPORT')
+  location.reload()
+}
+```
+
+If your users' networks all allow WebSocket, set `enableLongPollingFallback: false`. The
+client then always recovers on WebSocket.
+
+To test the fallback, run `localStorage.setItem('FORCE_LONG_POLLING', 'true')` in the
+console and reload. Remove the key, and the stored choice above, when you are done.
+
+[Long-polling fallback](/docs/architecture/long-polling-fallback/) describes the server
+side.
+
+## Send errors
+
+`send()` returns a promise that rejects when the message did not leave the client. Always
+handle it.
+
+| Error message | Cause |
+|---|---|
+| `Unexpected: WebSocket is not open` | The status is not `READY` |
+| `Unexpected: LongPolling is not connected` | Same, on long polling |
+| `Unexpected: LP session gone, reconnecting` | The server closed the polling session. The client opens a new one by itself, so try again |
+| `Unexpected: lp-send failed: <status>` | The backend answered a long-polling send with an HTTP error |
+| Message contains `exceeds 255 bytes` | `id` or `msgType` is too long |
+| `TypeError`, such as `Failed to fetch` | The network failed during a long-polling send |
+
+Nothing is queued. Keep the user's input until the promise resolves, and disable the send
+button while disconnected. Resolving means the message left the client, not that the
+backend handled it. To confirm that, use
+[`sendWaitAck`](/docs/sdk/core/#sendwaitack).
+
+**Sending again.** The backend ignores an `id` it has seen from this client in the last 2
+minutes. If `send()` rejects and you are not sure whether the message arrived, sending it
+again with the same `id` will not run your handler twice within that time, as long as it
+reaches the same backend instance. With `sendWaitAck` you need a new `id`, because an
+ignored message gets no reply. Put your own idempotency key in the payload when a repeat
+would do harm.
+
+## Backend errors
+
+When `HandleMessage` returns an error, or a rate limit applies, the client receives the
+error under the message type it sent. It is delivered to these places, and never to
+`onMessage`:
+
+| Package | Where to handle it |
+|---|---|
+| React, Vue | `usePipewaveError(msgType, handler)` |
+| Vanilla, core | `pw.onError(msgType, callback)` |
+| All except Vue | `onData`, where `Error` is set and `ReturnToId` is the ID of your request |
+
+The connection stays open. `sendWaitAck` does not see these errors and runs into its
+timeout. The [`request` helper](/docs/sdk/core/#wait-for-a-reply-of-any-type) rejects with
+the error text instead.
+
+If the backend cannot read a message at all, the error arrives under the type `error`.
+[Error codes](/docs/reference/error-codes/) lists the backend's own errors.
+
+## Errors in your handlers
+
+The client does not report errors thrown in message handlers. On WebSocket they become
+unhandled promise rejections, which error trackers usually pick up. On long polling they
+are swallowed. Catch them yourself if a payload can be malformed:
+
+```ts title="safely.ts"
+type Handler = (data: Uint8Array, id: string) => Promise<void>
+
+export function safely(handler: Handler, report: (error: unknown) => void): Handler {
+  return async (data, id) => {
+    try {
+      await handler(data, id)
+    } catch (error) {
+      report(error)
+    }
+  }
+}
+```
+
+Use it as `usePipewaveMessage('CHAT', safely(onChat, console.error))`.
+
+Do not let `onOpen`, `onClose` or `onMaxRetry` throw. The status update runs after them, so
+an error there leaves the UI on the old status.
+
+An unhandled `wire: unsupported version` rejection means that the client and the backend
+use different wire formats. Upgrade both to versions listed as
+[compatible](/docs/reference/compatibility/).
+
+## Related
+
+- [Core reference](/docs/sdk/core/): error classes, status values and retry settings
+- [Troubleshooting](/docs/troubleshooting/): fixes by symptom
+- [Reconnect and replay](/docs/architecture/reconnect-replay/): which messages arrive after
+  a reconnect
+- [Debug panel](/docs/guides/debug-panel/)

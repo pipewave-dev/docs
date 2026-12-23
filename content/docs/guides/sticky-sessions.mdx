@@ -1,0 +1,187 @@
+---
+title: Sticky sessions
+description: Find out if your load balancer needs sticky sessions, and route long-polling clients by the X-Pipewave-ID header with NGINX or HAProxy.
+---
+
+WebSocket clients do not need sticky sessions. Clients on long polling do, as soon as you run
+more than one Pipewave instance.
+
+| Your setup | Sticky sessions |
+|---|---|
+| One instance | Not needed |
+| Several instances, long-polling fallback turned off | Not needed |
+| Several instances, fallback on (the SDK's default) | Needed |
+
+## Why long polling is different
+
+A WebSocket is one connection that stays on one instance. The steps before it can reach any
+instance, because the one-time token is stored in Valkey. After a disconnect, the client can
+also reconnect to any instance.
+
+A long-polling client sends many separate requests, and the instance that got the first poll
+keeps the session in memory. If the load balancer spreads the requests:
+
+- `POST /lp-send` can reach an instance that does not know the session. It answers `404`, and
+  the client's `send()` rejects.
+- `POST /lp` on another instance starts the session again there, and takes it away from the
+  first one.
+
+This is hard to spot in tests, because most requests still work.
+
+## Option 1: turn off long polling
+
+This is the simplest choice if your users' networks allow WebSocket. Most do.
+
+```ts
+const config = {
+  backendEndpoint: 'realtime.example.com',
+  getAccessToken,
+  enableLongPollingFallback: false,
+}
+```
+
+The client then retries over WebSocket only, and any load balancer works.
+
+<Callout type="warn" title="Long polling with several instances has a known limit">
+In %GO_VERSION%, a long-polling user counts as offline about 60 seconds after connecting. From then
+on, messages sent from another instance do not reach them. Sticky sessions do not fix this.
+Until it is fixed, prefer option 1 if you run more than one instance and your backend sends
+messages to users. See
+[troubleshooting](/docs/troubleshooting/#a-long-polling-client-shows-as-offline).
+</Callout>
+
+## Option 2: route by X-Pipewave-ID
+
+The SDK sends the client's instance ID in the `X-Pipewave-ID` header with every HTTP request.
+Hash that header, and all requests of one session go to the same instance.
+
+<Tabs items={['NGINX', 'HAProxy']}>
+<Tab value="NGINX">
+
+```nginx title="pipewave.conf"
+upstream pipewave {
+  hash $http_x_pipewave_id consistent;
+  server pipewave-1:8080;
+  server pipewave-2:8080;
+}
+
+map $http_upgrade $connection_upgrade {
+  default upgrade;
+  ''      '';
+}
+
+server {
+  listen 80;
+
+  location / {
+    proxy_pass http://pipewave;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_read_timeout 60s;
+  }
+}
+```
+
+Browsers cannot set this header on the WebSocket request itself, so NGINX would send every
+WebSocket to the same instance. Give `/gw` its own upstream without the hash. If Pipewave is
+mounted under a path, include it, for example `/pipewave/gw`:
+
+```nginx
+upstream pipewave_ws {
+  least_conn;
+  server pipewave-1:8080;
+  server pipewave-2:8080;
+}
+
+# Inside server { }
+location /gw {
+  proxy_pass http://pipewave_ws;
+  proxy_http_version 1.1;
+  proxy_set_header Host $host;
+  proxy_set_header Upgrade $http_upgrade;
+  proxy_set_header Connection $connection_upgrade;
+  proxy_read_timeout 60s;
+}
+```
+
+</Tab>
+<Tab value="HAProxy">
+
+```text title="haproxy.cfg"
+defaults
+  mode http
+  timeout connect 5s
+  timeout client 60s
+  timeout server 60s
+  timeout tunnel 60s
+
+frontend web
+  bind :80
+  acl is_ws path_end /gw
+  use_backend pipewave_ws if is_ws
+  default_backend pipewave_http
+
+backend pipewave_http
+  balance hdr(X-Pipewave-ID)
+  hash-type consistent
+  server p1 pipewave-1:8080 check
+  server p2 pipewave-2:8080 check
+
+backend pipewave_ws
+  balance leastconn
+  server p1 pipewave-1:8080 check
+  server p2 pipewave-2:8080 check
+```
+
+</Tab>
+</Tabs>
+
+For another load balancer or a Kubernetes ingress, look for hashing on a request header, and
+use `X-Pipewave-ID`.
+
+Two settings matter with any proxy:
+
+- **Read timeout above 30 seconds.** A poll waits up to 30 seconds when there are no
+  messages. A shorter timeout ends it with an error, and one failed poll suspends the client.
+- **The upgrade headers for `/gw`.** Without them every WebSocket fails, and all clients fall
+  back to long polling.
+
+### When an instance stops
+
+Consistent hashing moves only the sessions of the instance that stopped. Their next poll
+starts the session on another instance. A poll that was open at that moment fails, which
+suspends the client, so the app needs the
+[reconnect banner](/docs/sdk/errors-and-reconnection/#recommended-reconnect-ui).
+
+## What about cookies?
+
+**Load balancer cookies** work only if the page and Pipewave have the same origin. The SDK
+does not send cookies to another origin.
+
+**The `__pw_uid` cookie** is set by Pipewave on `/issue-tmp-token` and holds the user ID. Do
+not use it for routing long polling. It has the same limit on origins, it is empty for
+anonymous users, and it expires after 5 minutes, while a polling session can last much
+longer.
+
+**Routing by client IP address** works, but people behind one office or mobile network all
+reach the same instance, and a phone that changes networks changes instance.
+
+## Test it
+
+1. Run two instances behind your load balancer, and open your app.
+2. In the browser console, run `localStorage.setItem('FORCE_LONG_POLLING', 'true')` and
+   reload.
+3. Send a message every second or so for a minute. No `/lp-send` request may answer `404`
+   after the first poll has started.
+4. Clean up: remove `FORCE_LONG_POLLING` from `localStorage` and `PIPEWAVE_TRANSPORT` from
+   `sessionStorage`, then reload.
+
+## Related
+
+- [Scaling](/docs/architecture/scaling/): what the instances share
+- [Long-polling fallback](/docs/architecture/long-polling-fallback/)
+- [Deployment](/docs/server/deployment/)

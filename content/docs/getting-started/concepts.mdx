@@ -1,179 +1,195 @@
 ---
 title: Core concepts
-description: Pipewave addresses users rather than connections, so a single user with multiple open tabs or devices receives every message on all of their active sessions automatically.
+description: Learn Pipewave's main ideas - users and sessions, typed binary messages, the code you write, reconnects with short replay, and running several servers.
 ---
 
-Before working with any API, it helps to understand three ideas that shape everything
-else in Pipewave: users versus connections, the session lifecycle, and how messages are
-typed.
+Pipewave addresses users, not connections. You send a message to `alice`, and Pipewave
+delivers it to every tab and device where Alice is connected, on whichever server holds the
+connection. This page explains the ideas behind that. The other pages assume you know them.
 
-A **user** may have several simultaneous **sessions** (one per tab, device, or
-reconnect attempt). Pipewave tracks sessions independently of the underlying transport,
-so messages sent "to a user" fan out to every session that user currently holds, and a
-session that briefly disconnects can resume without losing buffered messages.
+## How Pipewave works
 
-## How Pipewave Works
+Pipewave sits between your clients and your backend. It owns the connections, and asks your
+code only two questions: who is this, and what should happen with this message?
 
-Pipewave sits between your frontend and backend, managing realtime transport, reconnects, routing, and session state for you.
+<Mermaid chart={`sequenceDiagram
+  participant C as Client SDK
+  participant P as Pipewave
+  participant Y as Your code
+  C->>P: Access token
+  P->>Y: InspectToken
+  Y-->>P: User is alice
+  P-->>C: Connected
+  C->>P: Message of type CHAT_SEND
+  P->>Y: HandleMessage
+  Y-->>P: Reply of type CHAT_SENT
+  P-->>C: CHAT_SENT
+  Note over Y: later, for any reason
+  Y->>P: Send CHAT_INCOMING to bob
+  P-->>C: CHAT_INCOMING on all of bob's sessions`} />
 
-```
-┌────────┐  1. Bootstrap session  ┌──────────┐
-│ React  │ ─────────────────────► │ Pipewave │
-│ Client │                        │ Server   │
-│        │ ◄───────────────────── │          │
-│        │  4. Push messages      │          │
-└────────┘                        └────┬─────┘
-                                       │
-                           2. Validate   3. Handle
-                              Token         Message
-                                       │
-                                ┌──────▼───────┐
-                                │  Your Code   │
-                                │              │
-                                │ InspectToken │
-                                │ HandleMessage│
-                                └──────────────┘
-```
+1. **The client connects.** The SDK sends your app's access token and an ID for this session.
+2. **You identify the user.** Pipewave passes the token to your `InspectToken` function.
+3. **You handle messages.** Each message from a client goes to your `HandleMessage` function,
+   which can return a reply.
+4. **You send at any time.** Call `SendToUser` from anywhere in your backend.
 
-### Step by Step
+In [server mode](/docs/modes/server-mode/) the same steps happen over HTTP: `InspectToken`
+and `HandleMessage` are webhooks, and sending is a REST call.
 
-1. **Client establishes a Pipewave session** — the React SDK issues the temporary-token request, attaches any dynamic HTTP headers, and connects with a stable client `instanceID`
-2. **Token validation** — Pipewave calls your `InspectToken` function to verify the token and identify the user
-3. **Message routing** — when the client sends a message, Pipewave routes it to your `HandleMessage` function based on message type
-4. **Push to clients** — your handler can push messages to any user via `Services().SendToUser()`, and Pipewave routes them to the correct container or buffers them briefly during a reconnect window
+## Users, sessions and instance IDs
 
-## The Three Things You Implement
+A **user** is an ID that your code returns from `InspectToken`. Pipewave has no user table of
+its own.
 
-Pipewave handles connection management, liveness, reconnection, scaling, and message routing. **You only implement three things:**
+A **session** is one connected client, such as a browser tab. A user can have many. Each
+session is identified by the user ID and an **instance ID** that the SDK chooses.
 
-### 1. InspectToken — "Who is this user?"
+| You want to reach | Use |
+|---|---|
+| Everything one user has open | `SendToUser` |
+| One tab or device | `SendToSession`, with its instance ID |
+| Many users | `SendToUsers`, `SendToAuthenticated` or `SendToAll` |
 
-A function that takes a token string and returns the user identity. This is your authentication bridge.
+By default the SDK creates a new instance ID on every page load, so a reload starts a new
+session. The SDK keeps the ID while it reconnects in the same page. To keep it across
+reloads, provide [`getInstanceID`](/docs/sdk/core/#instance-id).
+
+**Anonymous** visitors have no user ID. Pipewave gives each one an instance ID, and you can
+reach them with `SendToAnonymous`. See
+[Authentication](/docs/guides/authentication/).
+
+## What you implement
+
+### InspectToken: who is this?
+
+It receives the raw `Authorization` header and returns a user ID, or an error to refuse the
+client. The SDK sends `Bearer <token>`, so remove the prefix:
 
 ```go
-func inspectToken(
-    ctx context.Context,
-    token string,
-    headers http.Header,
-) (
-    username string,
-    isAnonymous bool,
-    metadata map[string]string,
-    err error,
+func inspectToken(ctx context.Context, token string, headers http.Header) (
+	userID string, isAnonymous bool, metadata map[string]string, err error,
 ) {
-    claims, err := validateJWT(token)
-    return claims.UserID, false, nil, err
+	claims, err := validateJWT(strings.TrimPrefix(token, "Bearer "))
+	if err != nil {
+		return "", false, nil, errors.New("invalid token")
+	}
+	return claims.UserID, false, nil, nil
 }
 ```
 
-### 2. HandleMessage — "What do I do with this message?"
+It runs each time a client opens a connection. For clients on long polling it runs on every
+request, so keep it fast.
 
-An interface that receives typed messages and lets your business logic decide how to respond.
+### HandleMessage: what should happen?
+
+It receives the message type and the bytes. Return a type and bytes to reply, or an empty
+type for no reply:
 
 ```go
 func (h *handler) HandleMessage(
-    ctx context.Context,
-    auth pwTypes.WebsocketAuth,
-    inputType string,
-    data []byte,
-) (
-    outputType string,
-    res []byte,
-    err error,
-) {
-    // inputType tells you what the client wants
-    // data contains the message payload
-    // return a response type + data, or "" for no response
+	ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte,
+) (outputType string, res []byte, err error) {
+	switch inputType {
+	case "CHAT_SEND":
+		if err := h.saveAndForward(ctx, auth.UserID, data); err != nil {
+			return "", nil, errors.New("message not sent")
+		}
+		return "CHAT_SENT", nil, nil
+	default:
+		return "", nil, errors.New("unknown message type")
+	}
 }
 ```
 
-### 3. OnMessage handlers — "What happens when a message arrives on the client?"
+The client sees the text of an error you return, so do not put internal details in it.
 
-Use `usePipewaveMessage` to subscribe to a specific message type in any React component:
+### Client handlers: show it
+
+In the client, subscribe to the message types you care about:
 
 ```tsx
-usePipewaveMessage('CHAT_INCOMING_MSG', async (data: Uint8Array, id: string) => {
-    const msg = decode(data) as ChatPayload
-    addMessage(msg)
+usePipewaveMessage('CHAT_INCOMING', async (data) => {
+  addMessage(decode(data))
 })
 ```
 
-See the [React SDK reference](/docs/sdk/react/) for the full set of focused hooks.
+Vue has the same function as a composable. Without a framework, use `onMessage`. See
+[Choosing a package](/docs/sdk/choosing-a-package/).
 
-## Key Design Decisions
+## Messages
 
-### User-Based, Not Connection-Based
+A message has a **type**, a short text you choose, and a **payload** of bytes. All types share
+one connection, so chat, notifications and live updates need no separate channels:
 
-Most WebSocket libraries address individual connections. Pipewave addresses **users**. When you call `SendToUser("alice", ...)`, the message reaches Alice on **all her devices** — phone, laptop, tablet — without you tracking connections.
-
-### Session Lifecycle, Not Just "Connected / Disconnected"
-
-Authenticated sessions move through explicit runtime states:
-
-- `connected` — the session is actively attached to a transport
-- `temp_disconnected` — the client lost connection for a short time, such as a brief network issue. During this reconnect window, Pipewave buffers messages and will deliver them after the client reconnects within the configured timeout.
-- `transferring` — the current server is shutting down gracefully, so the session is being moved to another server. Pipewave keeps buffering messages during the handoff and reconnects the client to a new server to avoid message loss during scaling or deployment.
-
-This makes reconnect behavior much safer in multi-instance deployments.
-
-> When you scale down one server, Pipewave handles the handoff smoothly: existing connections are automatically moved to the remaining servers without downtime or message loss.
-
-### Temporary Buffering, Not a Durable Queue
-
-When an authenticated session disconnects unexpectedly, Pipewave can buffer messages for a bounded TTL window. If the client reconnects in time, those pending messages are drained before new concurrent sends are released.
-
-This is intentionally **not** an unbounded durable queue. It is session-scoped buffering designed to smooth over short network interruptions and container handoffs.
-
-The buffering TTL is configurable via `ACTIVE_CONNECTION.PENDING_MSG_TTL`, but it should be sized for short reconnect windows and handoff recovery, not long-term offline delivery. See [Reconnect and message replay](/docs/architecture/reconnect-replay/) for exactly how this buffering works.
-
-### Multiplexed Messages
-
-Instead of one connection per feature, Pipewave multiplexes everything over a **single transport**. Each message carries a type field, so chat, notifications, and live updates all share the same session.
-
-```
-Single Pipewave Session
-  ├── CHAT_INCOMING_MSG    → Chat handler
-  ├── NOTIFICATION_NEW     → Notification handler
-  └── LIVE_SCORE_UPDATE    → Score handler
+```text
+One session
+  ├── CHAT_INCOMING      → chat view
+  ├── NOTIFICATION       → notification badge
+  └── SCORE_UPDATE       → scoreboard
 ```
 
-### Binary by Default
+Pipewave does not read the payload. Encode it any way you like: plain text, JSON, MessagePack
+or Protobuf. The SDK puts the type and payload into a compact binary
+[frame](/docs/reference/wire-protocol/) for you.
 
-Pipewave transmits messages using a compact binary frame format instead of JSON. This is handled automatically by the SDK — you encode/decode with simple `encode()`/`decode()` calls.
+Keep type names to 32 ASCII characters or fewer if you want to count them separately in
+[metrics](/docs/guides/observability/).
 
-### Targeted Routing and Cross-Container ACK
+## When a connection drops
 
-Pipewave does not treat pub/sub as a blind "broadcast everywhere" layer. It prefers holder-aware targeted routing where possible:
+A session of a signed-in user is not lost with its connection. The server keeps it in one of
+three states:
 
-- targeted sends are routed to the container that owns the session
-- reconnect and transfer signals follow explicit control paths
-- ACK resolution can travel back across containers to the caller that initiated the send-with-ACK
+| State | Meaning |
+|---|---|
+| `connected` | The client is connected |
+| `temp_disconnected` | The connection dropped a moment ago, and the client may come back |
+| `transferring` | This server is shutting down, and the client is expected on another one |
 
-### Automatic Fallback
+While a session is `temp_disconnected`, messages from `SendToUser` and `SendToSession` are
+stored. If the same session reconnects in time, about a minute with the default settings, it
+receives them in order. The SDK reconnects by itself a few times, then reports `SUSPEND` and
+waits for you to call `resetRetryCount()`.
 
-If WebSocket is blocked (corporate firewalls, VPNs), Pipewave automatically falls back to Long Polling. Your handlers do not change, and long polling participates in the same session model with transport-aware session metadata.
+<Callout type="info" title="This is a short buffer, not an inbox">
+It covers brief network changes and deploys. Messages for users who are offline are dropped,
+and some sends are never stored: broadcasts, `SendToUsers`, and anything for anonymous
+visitors. Save data that must not be lost in your own database.
+[Delivery guarantees](/docs/architecture/delivery-guarantees/) lists every case.
+</Callout>
 
-## Architecture Overview
+To reach users who are offline, combine a send with a
+[push notification](/docs/guides/push-notifications/).
 
-For a single instance, the flow is straightforward. For production with multiple instances:
+## WebSocket and long polling
 
-```
-Clients ──► Load Balancer ──► Pipewave Instance 1 ──┐
-                      │─────► Pipewave Instance 2 ──┤──► PubSub (Valkey/Redis)
-                      └─────► Pipewave Instance 3 ──┘     │
-                                                          │
-                                                    Connection Store
-                                                   (Postgres/DynamoDB)
-```
+Clients use WebSocket. If a network blocks it, the SDK switches to HTTP long polling by itself.
+Your message handlers stay the same on both sides. Some details differ, for example how
+quickly the server notices that a client left. See
+[Long-polling fallback](/docs/architecture/long-polling-fallback/).
 
-- **No sticky sessions needed** — any instance can handle any reconnect
-- **Holder-aware routing** prefers targeted delivery instead of broad fan-out when Pipewave already knows where the session lives
-- **Connection Store** tracks `instance_id`, `holder_id`, `connection_type`, `status`, and reconnect-friendly metadata
+## Several servers
 
-Read the full [Architecture](/docs/architecture/overview/) guide for deep technical details.
+Every server shares one PostgreSQL database and one Valkey. The database knows which server
+holds which session. When you send to a user, Pipewave looks this up and passes the message
+only to those servers.
 
-## What's Next
+<Mermaid chart={`graph LR
+  C[Clients] --> LB[Load balancer]
+  LB --> A[Pipewave 1]
+  LB --> B[Pipewave 2]
+  LB --> D[Pipewave 3]
+  A & B & D <--> V[("Valkey<br/>messages between servers")]
+  A & B & D <--> P[("PostgreSQL<br/>sessions")]`} />
 
-- Follow the [Tutorial](/docs/guides/tutorial-echo/) to build a complete chat app
-- Set up your [Backend](/docs/getting-started/quickstart-embedded/) in 5 minutes
-- Set up your [Frontend SDK](/docs/sdk/react/) in 5 minutes
+WebSocket clients can connect and reconnect to any server, without sticky sessions.
+Long-polling clients need [sticky sessions](/docs/guides/sticky-sessions/) when you run more
+than one server. See [Scaling](/docs/architecture/scaling/).
+
+## What to read next
+
+- Run it: [embedded quickstart](/docs/getting-started/quickstart-embedded/) or
+  [server quickstart](/docs/getting-started/quickstart-server/)
+- Build a [chat app](/docs/examples/chat/) from scratch
+- Look inside: [Architecture overview](/docs/architecture/overview/)

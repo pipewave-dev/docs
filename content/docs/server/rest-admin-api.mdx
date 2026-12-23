@@ -1,67 +1,334 @@
 ---
 title: "REST admin API"
-description: The REST admin API exposed on pipewave-server's admin listener is the server-mode equivalent of the exported Go services in embedded mode, covering sends, presence, and monitoring.
+description: Send messages, wait for acknowledgements, check presence, disconnect sessions, trigger push notifications and run maintenance on pipewave-server with curl.
 ---
 
-Your backend drives `pipewave-server` through its admin API — the same capabilities
-as the embedded mode's `Services()` and `Monitoring()` interfaces, exposed as HTTP
-endpoints instead of Go method calls.
+Your backend controls `pipewave-server` through a JSON API on the admin listener, port 8081 by
+default. This page goes task by task. For every field, status code and schema, see the generated
+[API reference](/docs/server/api/).
 
-This page documents authentication, request and error conventions, and the full list
-of endpoints for sending messages, managing sessions, and checking presence.
-
-## Conventions
-
-- **Auth:** `Authorization: Bearer <api-key>` (exact scheme required); keys come from
-  `SERVER.API_KEYS`.
-- **Payloads:** message `payload` fields are base64 in JSON (opaque bytes to
-  pipewave).
-- **Strict decoding:** request bodies reject unknown JSON fields with `400`.
-- **Errors:** `{"error":{"code":"<code>","message":"..."}}` with the matching HTTP
-  status. Auth failure is `401` with code `LogicErrMissingAuthHeader`.
-  - **One exception:** `GET /api/v1/webhook/public-key` returns a flat
-    `{"error":"<string>"}` on 404. A client error parser written against the nested
-    shape will break on it.
-
-## Endpoints
-
-| Method | Route | Body / result |
-| --- | --- | --- |
-| POST | `/api/v1/messages/session` | `{user_id, instance_id, msg_type, payload, ack_timeout_ms?}` → `{"sent":true}`; with `ack_timeout_ms` waits for client ack → `{"acked":bool}` |
-| POST | `/api/v1/messages/user` | `{user_id, msg_type, payload, ack_timeout_ms?}` — all sessions of the user |
-| POST | `/api/v1/messages/users` | `{user_ids[], msg_type, payload}` — one publish, many users → always `{"sent":true}` |
-| POST | `/api/v1/messages/broadcast` | `{target:"all"` or `"authenticated"` or `"anonymous", msg_type, payload, instance_ids?[]}` (anonymous with no `instance_ids` means all anonymous) → always `{"sent":true}` |
-| DELETE | `/api/v1/sessions/{user_id}/{instance_id}` | force-disconnect one session → `200 {"disconnected":true}` |
-| DELETE | `/api/v1/sessions/{user_id}` | force-disconnect all sessions of a user → `200 {"disconnected":true}` |
-| GET | `/api/v1/sessions/{user_id}` | `{"sessions":[{instance_id, holder_id, connection_type, status, connected_at}]}` |
-| GET | `/api/v1/presence/{user_id}` | `{"online":bool}` |
-| POST | `/api/v1/presence/batch` | `{user_ids[]}` → `{"results":{id:bool}}` |
-| POST | `/api/v1/maintenance/cleanup` | `{"ok":true}` |
-| GET | `/api/v1/monitoring/connections` | `{"inside":{anonymous_connections,user_connections,total_users},"total":n}` |
-| GET | `/api/v1/monitoring/worker-pool` | `{"length","capacity","dropped"}` |
-| GET | `/api/v1/webhook/public-key` | `{"alg":"Ed25519","public_key_in_base64"}`; 404 `{"error":"webhook signature is disabled"}` when `SIGNATURE.MODE: disabled` |
-| GET | `/healthz` (no auth) | `200 {"healthy":true}` / `503`. Also reflects callback backend health, not just core — see [Deployment](/docs/server/deployment/) |
-
-### Send response shapes
-
-The two fields are optional pointers, so a response carries one or the other, never
-both:
-
-| Request | Response |
-|---|---|
-| without `ack_timeout_ms` | `{"sent":true}` — no `acked` field |
-| with `ack_timeout_ms` | `{"acked":bool}` — no `sent` field |
-
-`ack_timeout_ms` is only accepted by `/messages/session` and `/messages/user`. Because
-bodies are decoded with strict unknown-field rejection, sending it to
-`/messages/users` or `/messages/broadcast` returns 400, not a silently ignored field.
-
-## Example
+## Call the API
 
 ```bash
-# send to every session of a user, waiting up to 3s for an ack
-curl -X POST http://localhost:8081/api/v1/messages/user \
-  -H "Authorization: Bearer change-me" \
-  -H "Content-Type: application/json" \
-  -d '{"user_id":"UserA","msg_type":"CHAT_MESSAGE","payload":"aGVsbG8=","ack_timeout_ms":3000}'
+export PIPEWAVE=http://localhost:8081
+export PIPEWAVE_KEY=change-me-123
+
+curl -s $PIPEWAVE/api/v1/presence/alice -H "Authorization: Bearer $PIPEWAVE_KEY"
+# {"online":true}
 ```
+
+- **Authentication.** Send one of the `SERVER.API_KEYS` as `Authorization: Bearer <key>`. The word
+  `Bearer` is case-sensitive.
+- **Payloads are base64.** Pipewave does not look inside them. `eyJpZCI6NDJ9` is `{"id":42}`.
+- **Unknown fields are rejected** with 400, so a typo does not go unnoticed.
+- **Ids in a path** must be URL-encoded when they contain `/`, `?` or other reserved characters.
+
+<Callout type="error" title="Keep this port private">
+An API key can read presence and send to every user. Never expose the admin listener to the internet
+and never put a key in a frontend.
+</Callout>
+
+From a backend, wrap the calls once:
+
+<Tabs items={['Node.js', 'Python']}>
+<Tab value="Node.js">
+
+```js title="pipewave.mjs"
+const baseUrl = process.env.PIPEWAVE;
+const apiKey = process.env.PIPEWAVE_KEY;
+
+export async function sendToUser(userId, msgType, value) {
+  const response = await fetch(`${baseUrl}/api/v1/messages/user`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      user_id: userId,
+      msg_type: msgType,
+      payload: Buffer.from(JSON.stringify(value)).toString('base64'),
+    }),
+  });
+  if (!response.ok) throw new Error(`Pipewave ${response.status}: ${await response.text()}`);
+}
+
+await sendToUser('alice', 'ORDER_UPDATE', { id: 42 });
+```
+
+</Tab>
+<Tab value="Python">
+
+```python title="pipewave_client.py"
+import base64
+import json
+import os
+import urllib.request
+
+
+def send_to_user(user_id, msg_type, value):
+    request = urllib.request.Request(
+        f"{os.environ['PIPEWAVE']}/api/v1/messages/user",
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {os.environ['PIPEWAVE_KEY']}",
+            "Content-Type": "application/json",
+        },
+        data=json.dumps({
+            "user_id": user_id,
+            "msg_type": msg_type,
+            "payload": base64.b64encode(json.dumps(value).encode()).decode(),
+        }).encode(),
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:  # raises on 4xx and 5xx
+        return json.load(response)
+
+
+send_to_user("alice", "ORDER_UPDATE", {"id": 42})
+```
+
+</Tab>
+</Tabs>
+
+## Send messages
+
+Every send takes a `msg_type` of 1 to 255 bytes and a `payload`. Always include `payload`, and use
+`""` for an empty one: without it the server can drop the HTTP connection instead of answering.
+
+`{"sent":true}` means that Pipewave accepted the message. It does **not** mean that anyone received
+it, and you get the same answer when the user is offline. To know, [wait for an
+acknowledgement](#wait-for-an-acknowledgement).
+
+### Send to one user
+
+Reaches every open session of the user, on any replica. A session that is reconnecting gets the
+message when it is back.
+
+```bash
+curl -s $PIPEWAVE/api/v1/messages/user \
+  -H "Authorization: Bearer $PIPEWAVE_KEY" -H "Content-Type: application/json" \
+  -d '{"user_id":"alice","msg_type":"ORDER_UPDATE","payload":"eyJpZCI6NDJ9"}'
+# {"sent":true}
+```
+
+Add `push` to notify the user's phone or browser when no session is active:
+
+```bash
+curl -s $PIPEWAVE/api/v1/messages/user \
+  -H "Authorization: Bearer $PIPEWAVE_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "user_id": "alice",
+    "msg_type": "ORDER_UPDATE",
+    "payload": "eyJpZCI6NDJ9",
+    "push": { "title": "Order shipped", "body": "Order 42 is on its way", "data": { "id": "42" } }
+  }'
+# {"sent":true}
+```
+
+- Values in `data` must be strings.
+- Push needs `PUSH.ENABLED: true` and a registered device. While push is disabled the option is
+  ignored, with a line in the server log.
+- A user counts as active for up to a minute after closing the app, and gets no notification in that
+  time.
+- `push` works only on this endpoint, and not together with `ack_timeout_ms`.
+
+[Push notifications](/docs/guides/push-notifications/) has the complete setup. Browsers and apps
+register their device on the **client** listener, with the user's own token.
+
+### Send to one session
+
+Targets one browser tab or device. Take `instance_id` from the `auth` object of a
+[webhook](/docs/server/webhook/) or from the [session list](#list-sessions).
+
+```bash
+curl -s $PIPEWAVE/api/v1/messages/session \
+  -H "Authorization: Bearer $PIPEWAVE_KEY" -H "Content-Type: application/json" \
+  -d '{"user_id":"alice","instance_id":"tab-1","msg_type":"UPLOAD_DONE","payload":"eyJpZCI6NDJ9"}'
+# {"sent":true}
+```
+
+### Send to many users
+
+```bash
+curl -s $PIPEWAVE/api/v1/messages/users \
+  -H "Authorization: Bearer $PIPEWAVE_KEY" -H "Content-Type: application/json" \
+  -d '{"user_ids":["alice","bob"],"msg_type":"ROOM_MESSAGE","payload":"aGVsbG8="}'
+# {"sent":true}
+```
+
+One call is cheaper than a loop, but a session that is reconnecting **misses** the message. When
+every message matters, send to each user separately.
+
+### Broadcast
+
+```bash
+curl -s $PIPEWAVE/api/v1/messages/broadcast \
+  -H "Authorization: Bearer $PIPEWAVE_KEY" -H "Content-Type: application/json" \
+  -d '{"target":"all","msg_type":"MAINTENANCE","payload":"aGVsbG8="}'
+# {"sent":true}
+```
+
+| `target` | Reaches |
+| --- | --- |
+| `all` | Every connected session |
+| `authenticated` | Sessions that belong to a user |
+| `anonymous` | Anonymous sessions. Add `"instance_ids": ["..."]` to pick some of them |
+
+Broadcasts reach only sessions that are connected at that moment.
+
+### What is kept for a reconnecting client
+
+| Call | Session is reconnecting |
+| --- | --- |
+| `/messages/user`, `/messages/session` | Kept and delivered on reconnect |
+| The same with `ack_timeout_ms` | Not kept |
+| `/messages/users`, `/messages/broadcast` | Not kept |
+
+[Delivery guarantees](/docs/architecture/delivery-guarantees/) has the full picture, including time
+limits and restarts.
+
+## Wait for an acknowledgement
+
+Set `ack_timeout_ms` above 0 on `/messages/user` or `/messages/session`. The call then blocks until
+the client acknowledges or the time is up:
+
+```bash
+curl -s $PIPEWAVE/api/v1/messages/session \
+  -H "Authorization: Bearer $PIPEWAVE_KEY" -H "Content-Type: application/json" \
+  -d '{"user_id":"alice","instance_id":"tab-1","msg_type":"CONFIRM","payload":"aGVsbG8=","ack_timeout_ms":3000}'
+# {"acked":true}
+```
+
+- The answer has `acked` instead of `sent`.
+- `false` means no acknowledgement in time. The client may still have received the message. When no
+  session is found, `false` comes back at once.
+- For a user with several sessions, the first acknowledgement counts.
+- Set the timeout of your HTTP client higher than `ack_timeout_ms`.
+
+What the client has to do is described in [Acknowledgements](/docs/guides/acknowledgements/).
+
+## Check presence
+
+```bash
+curl -s $PIPEWAVE/api/v1/presence/alice -H "Authorization: Bearer $PIPEWAVE_KEY"
+# {"online":true}
+
+curl -s $PIPEWAVE/api/v1/presence/batch \
+  -H "Authorization: Bearer $PIPEWAVE_KEY" -H "Content-Type: application/json" \
+  -d '{"user_ids":["alice","bob"]}'
+# {"results":{"alice":true,"bob":false}}
+```
+
+`online` stays true until `HEARTBEAT_CUTOFF`, 60 s by default, after the last heartbeat. Someone who
+closed the tab a moment ago is still reported as online. Do not use presence to decide whether to
+send: call the send endpoint, which handles offline users.
+
+## Sessions
+
+### List sessions
+
+```bash
+curl -s $PIPEWAVE/api/v1/sessions/alice -H "Authorization: Bearer $PIPEWAVE_KEY"
+```
+
+```json
+{
+  "sessions": [
+    {
+      "instance_id": "tab-1",
+      "holder_id": "10-0-3-17-PhOeBZTD",
+      "connection_type": "gobwas",
+      "status": "connected",
+      "connected_at": "2026-12-22T09:10:57.561543Z"
+    }
+  ]
+}
+```
+
+| Field | Values |
+| --- | --- |
+| `holder_id` | The replica that holds the connection |
+| `connection_type` | `gobwas` for WebSocket, `long_polling` |
+| `status` | `connected`; `temp_disconnected`, waiting for a reconnect; `transferring`, its replica is shutting down |
+
+An unknown user gives an empty list.
+
+### Disconnect
+
+```bash
+# One session
+curl -s -X DELETE $PIPEWAVE/api/v1/sessions/alice/tab-1 -H "Authorization: Bearer $PIPEWAVE_KEY"
+# {"disconnected":true}
+
+# Every session of the user
+curl -s -X DELETE $PIPEWAVE/api/v1/sessions/alice -H "Authorization: Bearer $PIPEWAVE_KEY"
+# {"disconnected":true}
+```
+
+The answer is the same when there was nothing to disconnect. This only closes connections, and the
+SDK reconnects by itself. To keep someone out, first make `inspect_token` reject the token, then
+disconnect. For about a minute the session is still listed as `temp_disconnected`, and the user is
+still reported as online.
+
+## Maintenance and monitoring
+
+### Clean up
+
+```bash
+curl -s -X POST $PIPEWAVE/api/v1/maintenance/cleanup -H "Authorization: Bearer $PIPEWAVE_KEY"
+# {"ok":true}
+```
+
+Removes sessions left behind by a crashed replica, expired messages, and push devices that were not
+seen for `PUSH.STALE_AFTER`. Nothing runs this for you, so
+[schedule it](/docs/server/deployment/#schedule-the-cleanup). It is safe to call at any time.
+
+### Look at the load
+
+```bash
+curl -s $PIPEWAVE/api/v1/monitoring/connections -H "Authorization: Bearer $PIPEWAVE_KEY"
+# {"inside":{"anonymous_connections":1,"total_users":2,"user_connections":2},"total":7}
+
+curl -s $PIPEWAVE/api/v1/monitoring/worker-pool -H "Authorization: Bearer $PIPEWAVE_KEY"
+# {"capacity":4096,"dropped":0,"length":0}
+```
+
+- `inside` counts connections on the replica that answered. `total` covers all replicas and includes
+  sessions that are reconnecting.
+- `total_users` counts all anonymous sessions together as one user.
+- `dropped` above 0 means that the worker queue overflowed. See
+  [`WORKER_POOL`](/docs/server/configuration/#worker_pool).
+
+For dashboards and alerts, use the [Prometheus metrics](/docs/guides/observability/).
+
+### Other endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /healthz` | 200 `{"healthy":true}` or 503 `{"healthy":false}`. The only endpoint without an API key. [What it covers](/docs/server/deployment/#health-check) |
+| `GET /api/v1/webhook/public-key` | The key that [verifies webhooks](/docs/server/webhook/#verify-the-signature) |
+
+## Errors
+
+```json
+{ "error": { "code": "ErrInvalidInput", "message": "user_id and msg_type are required" } }
+```
+
+| Status | `code` | Reason |
+| --- | --- | --- |
+| 400 | `ErrInvalidInput` | Missing field, unknown field, invalid JSON or invalid base64 |
+| 401 | `LogicErrMissingAuthHeader` | Missing or wrong API key |
+| 404, 405 | none, plain text | Unknown path or wrong method |
+| 500 | `ErrUnexpected...` | Valkey or the database failed. Retry later |
+
+`GET /api/v1/webhook/public-key` is an exception. When signing is disabled it answers 404 with a flat
+`{"error":"webhook signature is disabled"}`.
+
+Sends have no idempotency key: a retry after a timeout can deliver a message twice. Put your own id
+in the payload if that matters.
+
+## Related
+
+- [API reference](/docs/server/api/)
+- [Webhooks](/docs/server/webhook/) for calls from Pipewave to your backend
+- [Error codes](/docs/reference/error-codes/)

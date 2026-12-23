@@ -22,6 +22,10 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" suppressHydrationWarning>
       <body className="flex min-h-screen flex-col">
+        {/* Without JavaScript nobody can switch tabs, so show every panel. */}
+        <noscript>
+          <style>{'[role="tabpanel"][data-state="inactive"]{display:block!important}'}</style>
+        </noscript>
         <RootProvider search={{ SearchDialog: StaticSearchDialog }}>{children}</RootProvider>
         {/*
           react-grab (https://www.react-grab.com/) — hover an element and press

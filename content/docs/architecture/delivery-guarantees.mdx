@@ -1,0 +1,185 @@
+---
+title: Delivery guarantees
+description: "For every Pipewave send call: what happens when the client is connected, reconnecting or offline, what can be lost, duplicated or reordered, and how to build reliable delivery."
+---
+
+Pipewave delivers at most once to a connected client, and tries again only for signed-in
+sessions that are briefly reconnecting. Messages can be lost, can occasionally arrive twice,
+and keep their order in the usual cases. For data that must arrive, store it in your own
+database and use Pipewave to announce it. The
+[pattern below](#reliable-delivery) shows how.
+
+A send that returns `nil` was accepted. It says nothing about receipt.
+
+## By connection state
+
+The states are:
+
+- **Connected**: a container holds an open connection.
+- **Reconnecting**: the connection dropped, and the last heartbeat is younger than
+  `HEARTBEAT_CUTOFF` (60 seconds by default). See
+  [the window](/docs/architecture/reconnect-replay/#how-long-the-window-lasts).
+- **Handover**: the container shut down cleanly and the client has not reconnected yet.
+- **Offline**: anything later, or never connected.
+
+| Call | Connected | Reconnecting | Handover | Offline |
+|---|---|---|---|---|
+| `SendToSession` | Sent | Stored, then replayed | Stored, then replayed | Dropped |
+| `SendToUser`, per session | Sent | Stored, then replayed | **Dropped** | Dropped |
+| `SendToUser` with push | Sent, no push | Stored, no push | Dropped, no push | Dropped, push sent |
+| `SendToUsers` | Sent | **Dropped** | Dropped | Dropped |
+| `SendToAuthenticated`, `SendToAll` | Sent | **Dropped** | Dropped | Dropped |
+| `SendToAnonymous` | Sent | Dropped | Dropped | Dropped |
+| `SendToSessionWithAck` | Sent, waits for the ack | Dropped, `false` after the timeout | Stored without an ack, `false` at once | `false` at once |
+| `SendToUserWithAck` | Sent to all sessions, first ack wins | Dropped, `false` at once or after the timeout | Dropped, `false` at once | `false` at once |
+| Reply from `HandleMessage` | Sent on the connection that asked | Dropped | Dropped | Dropped |
+
+Dropped messages do not produce an error. The [REST admin API](/docs/server/rest-admin-api/)
+behaves the same: `{"sent": true}` means accepted.
+
+A user can have sessions in different states. Each session is handled by its own row, and
+the push fallback applies only if **no** session has a recent heartbeat.
+
+## By transport
+
+"Sent" in the table above means different things on the two transports.
+
+| | WebSocket | Long polling |
+|---|---|---|
+| A message counts as sent when | The bytes are handed to the operating system | It is in the session's Valkey list |
+| Lost when | The network dies before the bytes arrive | The HTTP response that carries it fails. Messages leave the list before the response is written, up to 64 at once |
+| Survives a short gap between polls or connections | Only through replay | Yes, the list outlives the session by 60 seconds |
+| If the write itself fails | `SendToAll`, `SendToAnonymous` and replies lose the message. All other calls try to store it for replay | Same |
+| Sends from another container | Work while the client sends heartbeats | Broadcasts always work. Other sends stop working 60 seconds after the session starts, see [Limits of long polling](/docs/architecture/long-polling-fallback/#limits-of-long-polling) |
+
+## From client to server
+
+| | WebSocket | Long polling |
+|---|---|---|
+| `send()` resolves when | The frame is handed to the browser | The server answered `202`, after `HandleMessage` returned |
+| Lost when | The connection dies before the frame arrives. The SDK does not queue or resend | The request fails |
+| Order | Kept. One message is handled at a time | Kept only if you wait for each `send()` |
+| Same `id` sent twice within 2 minutes | The second one is ignored, without a reply, if it reaches the same container | Same |
+
+The server records an `id` before it calls `HandleMessage`. If the handler then fails, sending
+the same `id` again does nothing. Use a new `id` to retry, and put your own idempotency key
+in the payload. A message over the rate limit is not handled, and the client receives
+[`Rate limit exceeded.`](/docs/reference/error-codes/#errors-sent-to-clients).
+
+In server mode, `HANDLE_MESSAGE.MODE: forward` passes messages on as events, with
+[weaker guarantees](/docs/server/webhook/).
+
+## Duplicates
+
+A connected client normally receives each message once. Duplicates come from:
+
+- **Replay.** If deleting stored messages fails after they were read, they are replayed again
+  on the next reconnect.
+- **A late return.** A client can come back to the same container later than
+  `HEARTBEAT_CUTOFF` after its last heartbeat, but before the [old timer](#known-gaps) fires.
+  Until it fires, `SendToUser` both delivers each message and stores it. If the client
+  reconnects again in that time, it receives the stored copies too. `SendToSession` is not
+  affected.
+- **Your own retries.** `false` from a `WithAck` call means that no acknowledgement arrived in
+  time. The message may have been received anyway.
+
+Each frame has a server-generated `id`. It is the same for all sessions of one `SendToUser`
+that share a container, but different on other containers and for every new call, so do not
+use it to detect duplicates. Put your own ID in the payload.
+
+## Order
+
+| Situation | Order |
+|---|---|
+| One goroutine sends to one session, both on the same container | Kept |
+| The same, but the session is on another container | Kept by Valkey pub/sub |
+| Two containers send to the same session | Not defined |
+| Stored messages, then new ones | Stored ones first |
+| A reply to a request sent right after connecting over WebSocket | Can arrive before stored messages |
+| A message whose write failed | Stored after a delay, so it can arrive after later ones |
+
+If order matters, add a sequence number from your database and let the client sort.
+
+## Acknowledgements
+
+`SendToSessionWithAck` and `SendToUserWithAck` wait until the client confirms a message.
+
+- **`true` means the SDK received the frame**, before your message handler ran. It does not
+  mean that the user saw it or that the handler succeeded.
+- **`false` is not proof of loss.** The ack can be late, or dropped by the
+  [rate limiter](/docs/embedded/configuration/), which counts acks like other messages.
+- **Shutdown is an exception.** Calls that are waiting when their container shuts down return
+  `true` without an ack. Stop sending before you call `Shutdown()`, or check for shutdown
+  yourself.
+
+[Acknowledgements](/docs/guides/acknowledgements/) has the API and examples.
+
+## Known gaps
+
+These cases follow from the current implementation in %GO_VERSION%.
+
+**Silent drops.** When a network dies without closing the connection, the server needs 30 to
+40 seconds to notice, with the default `PING_CHECKER` settings. Messages sent during that
+time are written to a dead socket and are not stored. This is the most common cause of loss
+on mobile networks. Only an acknowledgement or a catch-up request reveals it.
+
+**Messages sent at the moment of a reconnect.** Taking over a session involves two
+containers. A message routed to the old container just as the session moves can be dropped,
+or stored too late for this reconnect and replayed on the next one.
+
+**A connection that drops during replay.** Stored messages are deleted before they are
+written to the new connection. If it fails at that point, the rest are lost.
+
+**A crashed container.** Messages sent to its sessions before the clients reconnect are lost.
+Messages stored earlier are kept.
+
+**An old timer removes a live session's record.** The old container's timer is not cancelled
+in two cases: the client returned later than `HEARTBEAT_CUTOFF` after its last heartbeat, or
+it connected to a second container while the first still believed it was connected. When the
+timer fires, about 2 minutes after the drop, it deletes the record of the session that is now
+connected again. The connection stays open and broadcasts still arrive. Reconnecting with the
+same instance ID helps for only about 2 minutes, because it leaves another timer behind. Until
+the client starts a session with a new instance ID, which a page reload does by default:
+
+- `CheckOnline` returns `false` for this session.
+- Sends to the user or session from other containers do not reach it.
+- `SendToUser` with a push option can push to a connected user.
+
+**Push starts late.** For up to 60 seconds after a user leaves, the user still counts as
+online. A message sent in that time is stored but not pushed. If the user does not return, it
+is lost.
+
+## Reliable delivery
+
+Treat Pipewave as a signal, and your database as the truth:
+
+<Mermaid chart={`
+sequenceDiagram
+    participant S as Your backend
+    participant DB as Your database
+    participant P as Pipewave
+    participant C as Client
+    S->>DB: save message 42
+    S->>P: SendToUser, message 42
+    P-->>C: message 42
+    Note over C: connection drops, misses 43 and 44
+    C->>P: reconnected
+    C->>S: give me everything after 42
+    S->>DB: read
+    S-->>C: 43, 44
+`} />
+
+1. Save the message with an increasing number before you send it.
+2. Include that number in the payload.
+3. On the client, remember the last number. When the status becomes `READY` again, or when a
+   number is missing, ask your backend for everything after it.
+4. Ignore numbers you already have.
+
+This handles loss, duplicates and order together, for every call and both transports. The
+[chat example](/docs/examples/chat/) is a place to start.
+
+## Related
+
+- [Reconnect and replay](/docs/architecture/reconnect-replay/)
+- [Push notifications](/docs/guides/push-notifications/)
+- [Connection lifecycle](/docs/architecture/connection-lifecycle/)

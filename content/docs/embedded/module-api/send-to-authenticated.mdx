@@ -1,16 +1,64 @@
 ---
 title: "SendToAuthenticated"
-description: SendToAuthenticated sends a message to every authenticated client while excluding anonymous connections, for user-facing announcements that guests should not see.
+description: SendToAuthenticated delivers a message to every connected session that belongs to a signed-in user, on every instance, and leaves out anonymous clients. Best effort, nothing is stored.
 ---
 
-`SendToAuthenticated` broadcasts to every currently authenticated session while
-skipping anonymous connections such as guests or pre-login pages. Use it for
-feature announcements or account-related notices meant only for signed-in users.
+`SendToAuthenticated` sends a message to every connected session that has a user ID, on all
+instances. Anonymous clients do not receive it. Use it for notices that only make sense for
+signed-in users.
 
-```go
-aErr := h.i.Services().SendToAuthenticated(ctx, "feature_update", payload)
+## Signature
+
+```go title="Signature"
+SendToAuthenticated(ctx context.Context, msgType string, payload []byte) aerror.AError
 ```
 
-Use this for user-facing announcements that should not reach anonymous sessions such as guests, pre-auth pages, or onboarding flows.
+## Parameters
 
-> **Live example:** [`go-embedded-example/02-hooks-demo`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo) is the runnable demo covering this API.
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds publishing |
+| `msgType` | `string` | Message type the client listens for, 1 to 255 bytes |
+| `payload` | `[]byte` | Content of the message. **Must not be nil**: a nil payload panics |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | The broadcast was published. Delivery follows in the background |
+| `ErrUnexpectedPubsub` | It could not be published to Valkey. Nobody received it |
+
+## Behaviour
+
+- Published once through Valkey. Every instance, this one included, delivers it to its own
+  signed-in sessions. No database query is needed.
+- A user with three open tabs receives it three times, once in each tab.
+- Clients that are reconnecting or offline do not get the message, and it is not replayed.
+- There is no push option.
+
+## Example
+
+```go title="release.go"
+package app
+
+import (
+    "context"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// AnnounceRelease asks open tabs to offer a reload.
+func AnnounceRelease(ctx context.Context, pw pipewave.ModuleDelivery, version string) error {
+    if aErr := pw.Services().SendToAuthenticated(ctx, "NEW_RELEASE", []byte(version)); aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+## Related
+
+- [SendToAll](/docs/embedded/module-api/send-to-all/): anonymous clients too
+- [SendToUsers](/docs/embedded/module-api/send-to-users/): a list of users
+- [Compare all send methods](/docs/embedded/setup/#which-sends-wait-for-a-reconnecting-client)
+- [Hooks example](/docs/examples/hooks/)

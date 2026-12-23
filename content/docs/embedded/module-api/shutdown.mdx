@@ -1,32 +1,104 @@
 ---
 title: "Shutdown"
-description: Shutdown gracefully stops a Pipewave instance by transitioning authenticated sessions to a transferring state so another container can claim them before closing transports.
+description: Shutdown stops a Pipewave instance and hands its sessions over, so clients can continue on another instance. The right order with http.Server, timing, and what is not preserved.
 ---
 
-`Shutdown` performs a graceful stop rather than closing every connection immediately.
-Authenticated sessions are marked as transferring and their ownership is cleared so
-another container can claim the reconnect, and transports close only after that state
-is persisted.
+`Shutdown` stops this instance in a way that lets clients continue elsewhere. It marks the open
+sessions as moving, closes their connections and releases the storage clients. Call it once, after your
+HTTP server has stopped accepting requests.
 
-```go
-pw.Shutdown()
+## Signature
+
+```go title="Signature: pipewave.ModuleDelivery"
+Shutdown()
 ```
 
-Shutdown is not just "close everything immediately". Pipewave:
+It takes no parameters and returns nothing. Problems are logged. **A second call panics.**
 
-- marks the instance as shutting down
-- transitions authenticated sessions to `transferring`
-- clears `holder_id` so another container can claim the reconnect
-- closes transports only after transfer-ready session state is stored
+## Behaviour
 
-This gives reconnecting clients a much safer handoff path during rolling deploys or pod termination.
+What happens, in this order:
 
-Call this during your application's graceful shutdown sequence, typically in response to OS signals:
+1. [IsHealthy](/docs/embedded/module-api/is-healthy/) turns false, and messages from other instances are
+   no longer received.
+2. Pending `WithAck` calls end early. They can return `acked = true` even though nothing was confirmed.
+3. Anonymous connections are closed.
+4. Signed-in sessions are marked `transferring` in the database, then closed. Close callbacks run.
+5. The worker pool finishes the queued jobs, and Pipewave writes a warning for sessions that did not
+   reconnect.
 
-```go
-signalChan := make(chan os.Signal, 1)
-signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-<-signalChan
+The call blocks for **at least 4 seconds**. Give the process enough time before it is killed: the
+default of 30 seconds in Kubernetes is enough for most deployments.
 
-pw.Shutdown()
+### What clients notice
+
+The SDKs reconnect by themselves and reach another instance with the same session. In between:
+
+| Message sent with | Result |
+|---|---|
+| [SendToSession](/docs/embedded/module-api/send-to-session/) | Stored and replayed after the reconnect |
+| Every other method | Not delivered to that session |
+
+So a rolling update keeps connections alive, but it is not free of message loss. Let clients load
+missed data when they reconnect if that matters to you.
+
+## Example
+
+```go title="run.go"
+package app
+
+import (
+    "context"
+    "errors"
+    "net/http"
+    "os"
+    "os/signal"
+    "syscall"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// Run serves until SIGINT or SIGTERM, then stops in the right order.
+func Run(server *http.Server, pw pipewave.ModuleDelivery) error {
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    defer stop()
+
+    serveErr := make(chan error, 1)
+    go func() { serveErr <- server.ListenAndServe() }()
+
+    var err error
+    select {
+    case <-ctx.Done():
+    case err = <-serveErr: // for example, the port is in use
+    }
+
+    // 1. No new requests. Open long polls get up to 10 seconds to finish.
+    shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    defer cancel()
+    _ = server.Shutdown(shutdownCtx)
+
+    // 2. Hand over the sessions and release resources.
+    pw.Shutdown()
+
+    if errors.Is(err, http.ErrServerClosed) {
+        return nil
+    }
+    return err
+}
 ```
+
+`server.Shutdown` does not touch WebSocket connections. They stay open until `pw.Shutdown` closes them.
+
+## Notes
+
+- Pipewave does not listen for signals. Your code has to call `Shutdown`.
+- Do not call Pipewave methods afterwards. The storage clients are closed.
+- It also stops the metrics listener. The admin server from
+  [Setup](/docs/embedded/setup/#add-the-admin-rest-api) is yours to stop.
+
+## Related
+
+- [IsHealthy](/docs/embedded/module-api/is-healthy/)
+- [Reconnect and replay](/docs/architecture/reconnect-replay/)
+- [Scaling](/docs/architecture/scaling/)

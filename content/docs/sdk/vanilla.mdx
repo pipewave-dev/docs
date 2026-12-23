@@ -1,120 +1,184 @@
 ---
 title: "@pipewave/vanilla"
-description: "@pipewave/vanilla is a thin adapter that re-exports the framework-neutral client API from @pipewave/core for projects with no framework or an unsupported one."
+description: "Use Pipewave from plain JavaScript or TypeScript, or from a framework without its own package: install, connect, send, subscribe and clean up."
 ---
 
-`@pipewave/vanilla` adds nothing on top of `@pipewave/core` beyond re-exporting its
-API under a package name that makes intent clear for non-framework projects. It has no
-peer dependencies and requires no framework.
+`@pipewave/vanilla` is the Pipewave client for projects without React or Vue. You create a
+client with `createPipewave`, subscribe with its `on*` methods, and open and close the
+connection yourself. It works in any framework that can run code when a view mounts and
+unmounts.
 
-Choose it when your project has no framework at all, or uses a framework without a
-dedicated Pipewave adapter.
+It re-exports the client from `@pipewave/core`, so the
+[core reference](/docs/sdk/core/) documents every method and option. This page shows how to
+put them together.
 
-## Installation
+## Install
+
+<Tabs items={['npm', 'pnpm', 'yarn', 'bun']}>
+<Tab value="npm">
 
 ```bash
-npm install @pipewave/vanilla @msgpack/msgpack
+npm install @pipewave/vanilla@%SDK_VERSION%
 ```
 
-No peer dependencies — no framework required.
+</Tab>
+<Tab value="pnpm">
 
-## What it exports
+```bash
+pnpm add @pipewave/vanilla@%SDK_VERSION%
+```
 
-Five values: `createPipewave`, `createPipewaveClient`, `createPipewaveRuntime`,
-`PipewaveModuleConfig`, `toPipewaveModuleConfig`.
+</Tab>
+<Tab value="yarn">
 
-Seven types: `PipewaveAckResult`, `PipewaveClient`, `PipewaveConfigInput`,
-`PipewaveModuleConfigProps`, `PipewaveRuntime`, `PipewaveSendArgs`, `RetryConfig`.
+```bash
+yarn add @pipewave/vanilla@%SDK_VERSION%
+```
 
-That is the whole package. Importing from `@pipewave/vanilla` and from
-`@pipewave/core` gives you identical objects — the vanilla package exists so that "I
-am not using a framework" has an obvious install target rather than making you reach
-for something named `core`.
+</Tab>
+<Tab value="bun">
 
-The full method reference lives on the [Core client](/docs/sdk/core/) page. Everything
-documented there applies unchanged here.
+```bash
+bun add @pipewave/vanilla@%SDK_VERSION%
+```
 
-## Complete example
+</Tab>
+</Tabs>
 
-No framework, no build-step assumptions:
+The package is ESM only, so use a bundler such as Vite, or an import map.
 
-```ts
+## Quick start
+
+A page with a form, a list of replies and a status label. The backend answers `ECHO_REQ`
+with `ECHO_RES`, as in the [echo example](/docs/examples/echo/).
+
+```html title="index.html"
+<p id="status"></p>
+<form id="form"><input id="input" /><button>Send</button></form>
+<ul id="messages"></ul>
+<script type="module" src="/main.ts"></script>
+```
+
+```ts title="main.ts"
 import { createPipewave } from '@pipewave/vanilla'
-import { encode, decode } from '@msgpack/msgpack'
 
-interface ChatMsg {
-    from_user_id: string
-    content: string
-}
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+const statusLabel = document.querySelector<HTMLParagraphElement>('#status')!
+const form = document.querySelector<HTMLFormElement>('#form')!
+const input = document.querySelector<HTMLInputElement>('#input')!
+const list = document.querySelector<HTMLUListElement>('#messages')!
 
 const pw = createPipewave({
-    backendEndpoint: 'api.example.com/pipewave',
-    getAccessToken: async () => localStorage.getItem('token') ?? '',
+  backendEndpoint: 'localhost:8080/pipewave', // no http:// or ws://
+  insecure: true, // http and ws, for local development only
+  getAccessToken: async () => 'alice',
 })
 
-const list = document.querySelector('#messages')!
-const badge = document.querySelector('#status')!
-
-// 1. Subscribe before connecting, so nothing is missed
-const offMessage = pw.onMessage('CHAT_INCOMING_MSG', async (data) => {
-    const msg = decode(data) as ChatMsg
-    const li = document.createElement('li')
-    li.textContent = `${msg.from_user_id}: ${msg.content}`
-    list.appendChild(li)
+// 1. Subscribe first, so nothing is missed.
+pw.onMessage('ECHO_RES', async (data) => {
+  const item = document.createElement('li')
+  item.textContent = decoder.decode(data)
+  list.append(item)
 })
 
-const offStatus = pw.onStatusChange(async (status) => {
-    badge.textContent = status
+pw.onStatusChange(async (status) => {
+  statusLabel.textContent = status
 })
 
-const offMaxRetry = pw.onMaxRetry(async (resetRetryCount) => {
-    const btn = document.createElement('button')
-    btn.textContent = 'Reconnect'
-    btn.onclick = () => { resetRetryCount(); btn.remove() }
-    document.body.appendChild(btn)
-})
-
-// 2. Connect explicitly — nothing happens until you do
+// 2. Connect.
 pw.connect()
 
-// 3. Send
-document.querySelector('#form')!.addEventListener('submit', async (e) => {
-    e.preventDefault()
-    const input = document.querySelector<HTMLInputElement>('#input')!
+// 3. Send. This rejects while disconnected, so keep the text until it succeeds.
+form.addEventListener('submit', async (event) => {
+  event.preventDefault()
+  try {
     await pw.send({
-        id: crypto.randomUUID(),
-        msgType: 'CHAT_SEND_MSG',
-        data: encode({ to_user_id: 'user_123', content: input.value }),
+      id: crypto.randomUUID(),
+      msgType: 'ECHO_REQ',
+      data: encoder.encode(input.value),
     })
     input.value = ''
-})
-
-// 4. Tear down when the page or view goes away
-window.addEventListener('beforeunload', () => {
-    offMessage()
-    offStatus()
-    offMaxRetry()
-    pw.disconnect()
+  } catch {
+    statusLabel.textContent = 'Not sent. Try again when connected.'
+  }
 })
 ```
 
-## Two things the adapters do for you
+Before you ship, add the
+[connection banner](/docs/sdk/errors-and-reconnection/#recommended-reconnect-ui). Without
+it, a user who loses the backend for a few seconds stays offline until they reload.
 
-Coming from the React or Vue docs, these are the differences that matter:
+## Connect and disconnect
 
-1. **Nothing connects automatically.** `createPipewave` builds the client;
-   `connect()` opens the connection. The React provider and Vue plugin do this on
-   mount.
-2. **Nothing unsubscribes automatically.** Every `on*` method returns an unsubscribe
-   function you are responsible for calling. The framework adapters tie this to
-   component teardown.
+Nothing connects until you call `connect()`, apart from a tab that is already
+[pinned to long polling](/docs/sdk/errors-and-reconnection/#long-polling).
 
-Connections are still reference-counted, so paired `connect()`/`disconnect()` calls
-from different parts of your app compose correctly, with a 3-second grace period
-before the socket actually closes.
+`connect()` and `disconnect()` count references. The first `connect()` opens the
+connection. It closes 3 seconds after the last `disconnect()`, so moving from one view to
+another does not reconnect.
+
+- Call `connect()` once at startup and keep that reference for the life of the app.
+- If a view also calls `connect()`, pair it with exactly one `disconnect()`. An extra
+  `disconnect()` breaks the client: the next `connect()` does nothing.
+- You do not need to disconnect when the page closes. The browser closes the socket.
+
+## Clean up subscriptions
+
+Each `on*` method returns an unsubscribe function. Call it when the view goes away. This
+is the shape most frameworks need:
+
+```ts title="room.ts"
+import type { PipewaveClient } from '@pipewave/vanilla'
+
+export function mountRoom(pw: PipewaveClient, onText: (text: string) => void) {
+  const decoder = new TextDecoder()
+  const offMessage = pw.onMessage('ROOM_MESSAGE', async (data) => {
+    onText(decoder.decode(data))
+  })
+  const offError = pw.onError('ROOM_MESSAGE', async (error) => {
+    console.error(error)
+  })
+  pw.connect()
+
+  return function unmount() {
+    offMessage()
+    offError()
+    pw.disconnect()
+  }
+}
+```
+
+In Svelte, return `mountRoom(...)` from `onMount`. In Solid, pass the result to
+`onCleanup`. In Angular, call it in `ngOnDestroy`.
+
+## Client methods at a glance
+
+| Task | Method |
+|---|---|
+| Open and close | [`connect()`, `disconnect()`](/docs/sdk/core/#connection) |
+| Send a message | [`send(args)`](/docs/sdk/core/#send) |
+| Send and wait for the reply | [`sendWaitAck(args, timeout?)`](/docs/sdk/core/#sendwaitack) |
+| Receive messages and errors | [`onMessage`, `onError`, `onData`](/docs/sdk/core/#subscriptions) |
+| Follow the connection | [`onStatusChange`, `onReconnect`, `onMaxRetry`, `onTransportChange`](/docs/sdk/core/#subscriptions) |
+| Recover from `SUSPEND` | [`resetRetryCount()`](/docs/sdk/errors-and-reconnection/#resetretrycount-or-reconnect) |
+| Read the current state | [`getStatus()`, `getTransport()`](/docs/sdk/core/#connection) |
+
+## All exports
+
+- **Values:** `createPipewave`, `createPipewaveClient`, `createPipewaveRuntime`,
+  `PipewaveModuleConfig`, `toPipewaveModuleConfig`
+- **Types:** `PipewaveClient`, `PipewaveConfigInput`, `PipewaveModuleConfigProps`,
+  `RetryConfig`, `PipewaveSendArgs`, `PipewaveAckResult`, `PipewaveRuntime`
+
+`WsStatus`, `DEFAULT_RETRY_CONFIG`, `MessageCodec`, `WebsocketEventHandler` and the error
+classes are not re-exported. Import them from `@pipewave/core`, after adding it to your
+dependencies at the same version. For status checks you can also compare with plain
+strings, since `onStatusChange` passes one: `status === 'READY'`.
 
 ## Related
 
-- [Core client](/docs/sdk/core/) — the full method reference
-- [React SDK](/docs/sdk/react/)
-- [Wire protocol reference](/docs/reference/wire-protocol/)
+- [Core reference](/docs/sdk/core/)
+- [Errors and reconnection](/docs/sdk/errors-and-reconnection/)
+- [Echo example](/docs/examples/echo/), which includes a vanilla version

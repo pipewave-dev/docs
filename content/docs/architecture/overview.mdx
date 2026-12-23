@@ -1,113 +1,144 @@
 ---
 title: Architecture overview
-description: Pipewave sits between clients and your backend, handling WebSocket and long-polling transport, session state, and message routing so your application code only deals with typed messages.
+description: Where Pipewave sits between clients and your backend, how a message travels in each direction, and which component owns connections, sessions, buffers and tokens.
 ---
 
-Pipewave manages the real-time transport layer end to end: accepting connections,
-issuing and validating session tokens, tracking which sessions belong to which user,
-and routing messages to the right session even when it lives on a different container.
+Pipewave keeps the connections to your clients and routes messages to the right one. Your
+backend decides who a user is, what a message means and what to store. Any Pipewave
+container can accept any user, because the record of who is connected where lives in a
+shared database and containers forward messages to each other through Valkey.
 
-This page maps the major components — transport, session store, routing, and pubsub —
-and how they interact, before the following pages go into each one in detail.
+## Topology
 
-## Network Profile
+<Mermaid chart={`
+flowchart LR
+    C["Clients<br/>SDK or custom client"]
+    LB["Load balancer<br/>TLS ends here"]
+    subgraph PW["Pipewave containers"]
+        A["Container A"]
+        B["Container B"]
+    end
+    BE["Your backend"]
+    V[("Valkey<br/>pub/sub, tokens,<br/>long-polling queues")]
+    DB[("PostgreSQL<br/>sessions, buffered messages,<br/>push devices")]
+    F["FCM<br/>optional"]
+    C <-->|"WebSocket or long polling"| LB
+    LB <--> A
+    LB <--> B
+    BE -->|"send"| PW
+    PW -->|"callbacks"| BE
+    A <--> V
+    B <--> V
+    A --> DB
+    B --> DB
+    PW -.->|"push"| F
+`} />
 
-High-concurrency systems often suffer from memory bloat due to allocating large read/write buffers per connection. Pipewave addresses this with low-level networking paradigms:
+The two [modes](/docs/modes/choosing-a-mode/) run the same core and differ only in how your
+backend is attached:
 
-- **kqueue / epoll / netpoll** — instead of dedicating a blocking goroutine per connection, Pipewave parks inactive connections in the OS kernel scheduler
-- read/write buffers are only provisioned when a socket fires an active event
+| | Embedded | Server |
+|---|---|---|
+| A Pipewave container is | Your Go process | The `pipewave-server` process |
+| Your backend sends with | `pw.Services()` method calls | The [REST admin API](/docs/server/rest-admin-api/) |
+| Pipewave calls your backend with | Go functions in `types.Fns` | [Webhooks](/docs/server/webhook/), and optionally [NATS](/docs/server/pubsub/) for events |
 
-This optimization profile is primarily about long-lived **WebSocket** transports. **Long polling** follows a different cost model: it relies on pending-message buffering and request/response batching per Pipewave instance, so it still consumes queue or buffer resources while waiting to deliver messages.
+## Sessions, users and containers
 
-## Multiplexed Binary Framing
+Three identifiers explain most of Pipewave's behaviour.
 
-Pipewave transmits payloads using a compact binary frame format. See the [wire protocol reference](/docs/reference/wire-protocol/) for the exact byte layout.
+- **User ID**: whatever your `InspectToken` callback returns. One user can have many
+  sessions.
+- **Instance ID**: one client, normally one browser tab. The user ID and instance ID
+  together identify a **session**. Opening a second connection with the same pair replaces
+  the first.
+- **Holder ID**: the container that owns the session's connection at the moment. Other
+  containers use it to know where to forward a message.
 
-Every frame follows the same compact envelope:
+Anonymous clients have no user ID. The server issues and signs their instance ID.
 
-```go
-type WebsocketResponse struct {
-    Id           string
-    ResponseToId string
-    MsgType      MessageType
-    Error        string
-    Binary       []byte
-    AckId        string
-}
-```
+## How a message reaches a client
 
-By separating `MsgType` from generic `Binary` data:
+`SendToUser(ctx, "alice", …)` can run on any container.
 
-1. the routing layer knows who should handle the payload without parsing the entire body
-2. multiple logical endpoints can share the same transport
-3. errors are isolated cleanly from the main payload
+<Mermaid chart={`
+sequenceDiagram
+    participant App as Your code
+    participant A as Container A
+    participant DB as PostgreSQL
+    participant V as Valkey pub/sub
+    participant B as Container B
+    participant T1 as Tab 1
+    participant T2 as Tab 2
+    App->>A: SendToUser alice
+    A->>DB: which containers hold alice?
+    DB-->>A: A holds tab 1, B holds tab 2
+    A->>T1: write frame
+    A->>V: publish to B
+    A-->>App: nil
+    V->>B: forward
+    B->>T2: write frame
+`} />
 
-`ResponseToId` carries the `Id` of the request a frame answers, which is how request/response pairing works. `AckId` is set only on ACK-aware sends, so the receiver can confirm delivery — see the [send-to-user-with-ack](/docs/embedded/module-api/send-to-user-with-ack/) reference.
+1. The container looks up the user's sessions in the database.
+2. It writes directly to the sessions it holds, and publishes one message to every other
+   container that holds one.
+3. A container that owns a session which is currently reconnecting stores the message
+   instead of writing it.
 
-## Holder-Aware Routing
+Broadcasts (`SendToAll`, `SendToAuthenticated`, `SendToAnonymous`) skip the lookup. They go
+to every container, and each one writes to its own connections.
 
-Pipewave leans on explicit target routing instead of treating pub/sub as a broad fan-out bus for every operation.
+The call returns as soon as the message is written locally and published. A `nil` error means
+Pipewave accepted the message. It does not mean that a client received it, or that anyone
+was connected. [Delivery guarantees](/docs/architecture/delivery-guarantees/) lists what
+each call does in each connection state.
 
-- targeted session and user sends prefer the known `holder_id`
-- reconnect and transfer signals use dedicated control messages
-- cross-container ACK resolution routes the completion signal back to the source container
+## How a message reaches your backend
 
-This makes multi-instance behavior more predictable and reduces wasted work on containers that do not own the destination session.
+1. The client sends one binary [wire frame](/docs/reference/wire-protocol/) with an ID, a
+   message type and a payload.
+2. The container that holds the connection checks the rate limit and drops IDs it has
+   already seen in the last 2 minutes.
+3. It calls `HandleMessage` with the session's identity, the message type and the raw
+   payload. Pipewave never parses the payload.
+4. If the callback returns a message type, the result goes back over the same connection
+   with `responseToId` set to the request ID.
 
-## Temporary Disconnect Buffering
+On a WebSocket, Pipewave reads the next frame of a connection only after `HandleMessage` has
+returned. This keeps a client's messages in order, and it means that a slow handler delays
+that client's later messages.
 
-Authenticated sessions can briefly survive transport loss through a bounded reconnect window.
+## Who owns which state
 
-- the session moves into `temp_disconnected`
-- pending outbound frames are stored in the pending-message repository
-- on reconnect, Pipewave drains the buffered frames before exposing the new connection for concurrent sends
-- if the reconnect window expires first, the session state and pending messages are cleaned up
+| State | Owner | How long it lives |
+|---|---|---|
+| Open sockets and long-polling sessions | Memory of one container | Until the connection closes |
+| Rate-limit counters, seen message IDs, reconnect timers, waiting acknowledgements | Memory of one container | Lost when the container stops |
+| Connection token | Valkey | 10 seconds, single use |
+| Messages waiting for the next long poll | Valkey list, one per session | 10 minutes after a poll, 60 seconds after the session closes |
+| Forwarded messages between containers | Valkey pub/sub | Not stored. A container that is not subscribed misses them |
+| Session record: user, instance, holder, transport, status, last heartbeat | PostgreSQL | Until the reconnect window ends. Rows of a crashed container stay until [`CleanUp`](/docs/embedded/module-api/clean-up/) |
+| Messages buffered for a reconnecting session | PostgreSQL | Until the session reconnects or its window ends |
+| Push device tokens | PostgreSQL | Until unregistered, reported dead by FCM, or removed by `CleanUp` |
+| Identity, permissions, rooms, message history | Your backend | Up to you |
 
-This is designed to survive short network drops and rolling deploy handoffs. It is not a durable offline queue. See [Reconnect and message replay](/docs/architecture/reconnect-replay/) for the full mechanism.
+Pipewave has no message history, rooms or topics. If a message must never be lost, store it
+in your own database first and treat Pipewave as the fast way to tell clients about it.
 
-## Reconnect Ordering via Drain Phase
+## Connection cost
 
-Pipewave runs a drain phase for reconnects:
+- **WebSocket**: idle connections are parked in the operating system's `epoll` or `kqueue`,
+  so there is no goroutine waiting per connection. This needs access to the raw TCP socket,
+  which is why TLS must end at a proxy in front of Pipewave.
+- **Long polling**: every waiting client holds an HTTP request and a blocking Valkey read
+  for up to 30 seconds. Treat it as a fallback for networks that block WebSocket.
 
-- a reconnecting transport is not immediately opened to normal concurrent sends
-- buffered messages are delivered first
-- only after draining finishes are regular sends unblocked
+## Read next
 
-This improves ordering during the reconnect window and reduces the chance that fresh messages overtake buffered ones.
-
-## Ping / Pong Liveness
-
-Pipewave performs server-driven transport liveness checks.
-
-- the server periodically sweeps idle connections
-- if a transport has been idle longer than `PING_CHECKER.PING_IDLE_AFTER`, Pipewave sends a ping
-- if no pong arrives before `PING_CHECKER.PONG_TIMEOUT`, the connection is closed and the session lifecycle logic takes over
-
-This transport-level liveness check is separate from any application-level heartbeat message type you define yourself. See [Connection lifecycle](/docs/architecture/connection-lifecycle/) for the full state machine.
-
-## Long Polling Batch Optimization
-
-When environments prevent WebSocket upgrades (strict VPNs, old infrastructure), Pipewave transitions to long polling.
-
-To prevent "one HTTP request per message" overhead:
-
-- if a user's pending queue contains multiple messages, the server batches them
-- wraps them into a single binary frame container: `[<msg1>, <msg2>, <msg3>]`
-- the frontend `LongPollingService` unmarshals the batch and dispatches events sequentially
-
-Long polling participates in the same session lifecycle as WebSocket: session inspection exposes `connection_type`, and reconnect draining behavior is aligned across both transports.
-
-That said, long polling should be treated as a compatibility fallback rather than the main performance path. Unlike idle WebSocket sockets managed through `kqueue / epoll / netpoll`, long polling depends on per-instance pending buffers or queue-backed storage to hold messages until the next poll drains them. See [Long-polling fallback](/docs/architecture/long-polling-fallback/) for how the frontend triggers and manages this.
-
-## Distributed Delivery via User ID
-
-Traditional WebSocket management often requires sticky sessions. Pipewave abstracts connection ownership into persisted session metadata, focusing on **User ID + Instance ID + Holder ID** instead.
-
-The architecture is designed to sit alongside a distributed pub/sub bus:
-
-- a send can be routed directly to the container that owns the target session
-- if the session is reconnecting, the message can be buffered for later drain
-- graceful shutdown clears holder ownership and moves authenticated sessions to `transferring`
-- no sticky session configuration is required in the load balancer, though it can still be used as an optimization
-
-See [Scaling Pipewave horizontally](/docs/architecture/scaling/) for the multi-instance deployment model, and [Storage and pubsub adapters](/docs/architecture/adapters/) for the pluggable backends this relies on.
+- [Connection lifecycle](/docs/architecture/connection-lifecycle/): connecting, heartbeats
+  and closing
+- [Reconnect and replay](/docs/architecture/reconnect-replay/): what happens when a
+  connection drops
+- [Delivery guarantees](/docs/architecture/delivery-guarantees/): loss, duplicates and order
+- [Scaling](/docs/architecture/scaling/): running more than one container

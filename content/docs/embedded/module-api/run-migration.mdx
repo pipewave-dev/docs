@@ -1,58 +1,69 @@
 ---
 title: "RunMigration"
-description: RunMigration applies pending schema migrations to the configured repository and returns an error instead of panicking, letting you decide whether a failure is fatal.
+description: RunMigration applies pending schema migrations and returns an error instead of panicking. Why AUTO_MIGRATION already does this at startup, and when a separate migration step is needed.
 ---
 
-`RunMigration` applies any pending schema migrations for the configured repository.
-Most deployments never need to call it directly, since automatic migration already runs
-during adapter construction — this is for cases where you manage migrations
-explicitly.
+`RunMigration` brings the database schema to the version this release needs. You rarely call it:
+`pipewave.New` has already migrated or checked the schema before you get an instance.
 
-```go
-if err := pw.RunMigration(); err != nil {
-    log.Fatalf("run migration: %v", err)
-}
+## Signature
+
+```go title="Signature: pipewave.ModuleDelivery"
+RunMigration() error
 ```
 
-Returns an error rather than panicking, so you decide whether a migration failure is fatal.
+It takes no parameters. The error is an ordinary `error` that says which step failed. It returns nil
+when there is nothing to do.
 
-## When you need to call it
+## How it relates to `AUTO_MIGRATION`
 
-You usually do not. `AUTO_MIGRATION` already handles migrations during adapter construction — before `New()` returns:
+| [`AUTO_MIGRATION`](/docs/embedded/configuration/#auto_migration) | `pipewave.New` | `RunMigration` afterwards |
+|---|---|---|
+| `true` | Migrates | Nothing left to do |
+| `false`, schema is current | Starts | Nothing left to do |
+| `false`, schema is missing or older | **Panics** | Never reached |
 
-| `AUTO_MIGRATION` | Behaviour at startup |
-|---|---|
-| `true` | migrations run automatically |
-| `false` | the schema is **verified** instead; startup fails if the database is behind the binary |
+With `AUTO_MIGRATION: false` this method therefore cannot create or upgrade the schema. Run a separate
+migration job or your own SQL first. [Schema migrations](/docs/embedded/configuration/#schema-migrations)
+has both recipes and the current version numbers.
 
-`RunMigration()` is the explicit escape hatch for the same work. It ignores `AUTO_MIGRATION` and always migrates. Reach for it when you want migration to be a deliberate step you control and log, as `pipewave-server` does:
+## Behaviour
 
-```go
-pw.SetFns(fns)
+With PostgreSQL:
 
-if err := pw.RunMigration(); err != nil {
-    fatal("run migration", err)
+- **One transaction.** All pending migrations are applied together, or none of them.
+- **Safe with several instances.** The version record is locked, so one instance migrates while the
+  others wait and then find nothing to do. Only on an empty database can the others fail, with a
+  `duplicate key` error. Run it again.
+- **No downgrade.** It returns an error when the database is newer than this release.
+
+With the [DynamoDB repository](/docs/embedded/configuration/#dynamodb), it creates tables that are
+missing and returns an error when an existing table has different keys.
+
+## Example
+
+Calling it anyway does no harm, and gives you a clear log line at startup:
+
+```go title="migrate.go"
+package app
+
+import (
+    "fmt"
+    "log/slog"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+func ConfirmSchema(pw pipewave.ModuleDelivery) error {
+    if err := pw.RunMigration(); err != nil {
+        return fmt.Errorf("pipewave schema: %w", err)
+    }
+    slog.Info("pipewave schema is up to date")
+    return nil
 }
-
-// only start serving once the schema is known-good
-server := &http.Server{Addr: ":8080", Handler: pw.Mux()}
 ```
-
-> With `AUTO_MIGRATION: true` **and** an explicit `RunMigration()` call, migration is attempted twice. That is harmless — the second call is a no-op — but the first attempt is the one that can fail your boot.
-
-## Behavior
-
-- **Idempotent.** Progress is tracked in a `schema_version` table. When the recorded version already equals the binary's latest migration, the call commits a no-op and returns `nil`.
-- **Safe from multiple replicas.** The whole operation runs in one transaction and takes a row lock (`SELECT ... FOR UPDATE`) on the version row, so concurrent containers serialize: one migrates, the others observe the new version and no-op. You do not need an external lock or an init container.
-- **Refuses to downgrade.** If the database version is *newer* than the binary, it returns an error rather than attempting a rollback. This is what stops an old replica from corrupting a schema already migrated by a newer deploy.
-- **All or nothing.** Migrations are applied inside the transaction and rolled back together on failure, so a partial upgrade is not left behind.
-
-## DynamoDB
-
-The DynamoDB adapter implements the same method, but the work is table creation rather than versioned SQL migration. It is governed by `DYNAMODB.CREATE_TABLES` and the `DYNAMODB.TABLES` block — see [Configuration](/docs/embedded/configuration/).
 
 ## Related
 
-- [Configuration](/docs/embedded/configuration/) — `AUTO_MIGRATION`, `POSTGRES`, `DYNAMODB`
-- [IsHealthy](/docs/embedded/module-api/is-healthy/) — readiness after startup
-- [Shutdown](/docs/embedded/module-api/shutdown/) — graceful teardown
+- [Schema migrations](/docs/embedded/configuration/#schema-migrations)
+- [Setup and wiring](/docs/embedded/setup/)

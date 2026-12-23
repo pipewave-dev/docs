@@ -1,15 +1,89 @@
 ---
 title: "SendToUsers"
-description: SendToUsers sends a message to multiple specified users in a single call, serializing the payload once and publishing it to all of their active sessions.
+description: SendToUsers sends one message to a list of users with a single database lookup. It reaches connected sessions only and does not keep messages for clients that are reconnecting.
 ---
 
-`SendToUsers` sends the same message to a list of users at once. The payload is
-serialized a single time and delivered to every active session of every target user,
-which is more efficient than calling `SendToUser` in a loop.
+`SendToUsers` sends the same message to every connected session of the users you list. It needs
+one database query and at most one published message per instance, however long the list is.
+Unlike `SendToUser`, it does not keep the message for a client that is reconnecting.
 
-```go
-userIDs := []string{"user-1", "user-2", "user-3"}
-aErr := h.i.Services().SendToUsers(ctx, userIDs, "team_update", payload)
+## Signature
+
+```go title="Signature"
+SendToUsers(ctx context.Context, userIDs []string, msgType string, payload []byte) aerror.AError
 ```
 
-More efficient than calling `SendToUser` in a loop — the payload is serialized once and delivered to all target users. Each user receives the message on all their active sessions.
+## Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database lookup and publishing |
+| `userIDs` | `[]string` | The recipients. An empty list does nothing |
+| `msgType` | `string` | Message type the client listens for, 1 to 255 bytes |
+| `payload` | `[]byte` | Content of the message, the same for everyone. **Must not be nil** |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | The message was accepted, also when none of the users is connected |
+| `ErrUnexpectedDatabase` | The sessions could not be read. Nothing was sent |
+
+A failure to reach another instance is logged, not returned. A nil `payload` panics when a
+recipient has a session on another instance.
+
+## Behaviour
+
+| Session state | What happens |
+|---|---|
+| Connected, any instance | Delivered |
+| Reconnecting (`temp_disconnected`) | **Dropped** |
+| Moving off a stopping instance (`transferring`) | Dropped |
+| No session | Dropped. There is no push option |
+
+Use it for messages that are soon outdated, such as typing indicators, live scores or cursor
+positions. When recipients must not miss a message because of a short network drop, call
+[SendToUser](/docs/embedded/module-api/send-to-user/) for each of them.
+
+## Example
+
+```go title="rooms.go"
+package app
+
+import (
+    "context"
+    "encoding/json"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// ShowTyping tells the other room members that someone is typing.
+func ShowTyping(ctx context.Context, pw pipewave.ModuleDelivery, roomID, typingUser string, members []string) error {
+    recipients := make([]string, 0, len(members))
+    for _, id := range members {
+        if id != typingUser {
+            recipients = append(recipients, id)
+        }
+    }
+
+    payload, err := json.Marshal(map[string]string{"room_id": roomID, "user_id": typingUser})
+    if err != nil {
+        return err
+    }
+    if aErr := pw.Services().SendToUsers(ctx, recipients, "ROOM_TYPING", payload); aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+## Notes
+
+With the DynamoDB repository, only sessions on the calling instance are reached. See
+[known limits](/docs/embedded/configuration/#dynamodb).
+
+## Related
+
+- [SendToUser](/docs/embedded/module-api/send-to-user/): one user, with replay and push
+- [SendToAuthenticated](/docs/embedded/module-api/send-to-authenticated/): everyone signed in
+- [Compare all send methods](/docs/embedded/setup/#which-sends-wait-for-a-reconnecting-client)

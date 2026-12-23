@@ -1,15 +1,81 @@
 ---
 title: "CheckOnline"
-description: CheckOnline reports whether a specific user currently has any active sessions, for presence indicators or gating a send.
+description: CheckOnline reports whether a user has at least one live session on any instance, and why the answer can stay true for up to a minute after they disconnect.
 ---
 
-`CheckOnline` looks up whether a single user has at least one active session right
-now. Use it for presence indicators in a UI, or to decide whether a message should be
-sent immediately or queued for later delivery.
+`CheckOnline` tells you whether a user has at least one session, on any instance. Use it for
+presence dots and similar hints. It is not a reliable test for "will this message arrive".
 
-```go
-isOnline, aErr := h.i.Services().CheckOnline(ctx, "user_123")
-if !isOnline {
-    // User is not connected
+## Signature
+
+```go title="Signature"
+CheckOnline(ctx context.Context, userID string) (isOnline bool, aErr aerror.AError)
+```
+
+## Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database query |
+| `userID` | `string` | The ID returned by your [InspectToken](/docs/embedded/inspect-token/) |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `true, nil` | The user has a session with a recent heartbeat |
+| `false, nil` | No such session. Unknown users give the same result |
+| `false, ErrUnexpectedDatabase` | The query failed. Treat it as "unknown", not as offline |
+
+## Behaviour
+
+- The answer comes from the database, so it covers all instances.
+- A session counts until `HEARTBEAT_CUTOFF` (60 seconds by default) after its last heartbeat. After
+  a user closes the page, the result therefore **stays true for up to a minute**. The same goes for
+  sessions that are reconnecting.
+- Every call runs a query. For a list of users, use
+  [CheckOnlineMultiple](/docs/embedded/module-api/check-online-multiple/).
+
+Do not use the result to decide whether to send.
+[SendToUser](/docs/embedded/module-api/send-to-user/) copes with offline users by itself. Its
+`WithPush` option covers "notify them if they are away".
+
+## Example
+
+```go title="presence.go"
+package app
+
+import (
+    "net/http"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// PresenceHandler answers GET /users/{id}/presence with "online" or "offline".
+func PresenceHandler(pw pipewave.ModuleDelivery) http.HandlerFunc {
+    return func(w http.ResponseWriter, r *http.Request) {
+        online, aErr := pw.Services().CheckOnline(r.Context(), r.PathValue("id"))
+        if aErr != nil {
+            http.Error(w, "presence is unavailable", http.StatusServiceUnavailable)
+            return
+        }
+        if online {
+            _, _ = w.Write([]byte("online"))
+            return
+        }
+        _, _ = w.Write([]byte("offline"))
+    }
 }
 ```
+
+## Notes
+
+With the DynamoDB repository the result is always `false`. See
+[known limits](/docs/embedded/configuration/#dynamodb).
+
+## Related
+
+- [CheckOnlineMultiple](/docs/embedded/module-api/check-online-multiple/)
+- [GetUserSessions](/docs/embedded/module-api/get-user-sessions/): tell connected and
+  reconnecting sessions apart
+- [OnCloseRegister](/docs/embedded/module-api/on-close-register/): react when a session ends

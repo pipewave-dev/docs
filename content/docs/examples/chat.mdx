@@ -1,0 +1,661 @@
+---
+title: "Tutorial: build a chat app"
+description: Build a one-to-one chat from an empty directory with Go, React and Pipewave, including delivery ticks, typing hints, offline detection and replay after a reconnect.
+---
+
+In this tutorial you build a chat between two users, from an empty directory. The backend is
+a Go program with Pipewave embedded, the frontend is a React app. At the end, a sent message
+shows `✓` when the server has passed it on and `✗` when the other user is offline.
+
+Every file on this page is complete, so you can copy it as it is. The finished project is
+[go-embedded-example/03-simple-chat](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/03-simple-chat).
+
+<Mermaid chart={`sequenceDiagram
+  participant A as alice
+  participant S as Go backend
+  participant B as bob
+  A->>S: CHAT_SEND_MSG
+  S->>B: CHAT_INCOMING_MSG
+  S-->>A: CHAT_SEND_MSG with ok = true
+  Note over A: ✓`} />
+
+You need Go 1.25.5 or newer, Node.js 22.12 or newer, and Docker. Ports 8080, 29105, 29106
+and 5173 must be free. Replace `%GO_VERSION%` and `%SDK_VERSION%` with the
+[current versions](/docs/getting-started/installation/#find-the-current-versions).
+
+## 1. Start the storage
+
+Pipewave keeps sessions in PostgreSQL and uses Valkey to pass messages between instances.
+
+```bash
+mkdir -p chat/backend
+cd chat/backend
+```
+
+```yaml title="backend/docker-compose.yml"
+# Storage for the example. The Go backend itself runs on the host (`go run .`).
+# Passwords are for local development only.
+services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--requirepass", "veryStrongP@ssw0rd"]
+    ports:
+      - "29105:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-a", "veryStrongP@ssw0rd", "ping"]
+      interval: 2s
+      retries: 15
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "29106:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 15
+```
+
+```bash
+docker compose up -d --wait
+```
+
+## 2. Create the backend
+
+```bash
+go mod init simple-chat
+```
+
+`main.go` connects Pipewave to the storage, tells it who is connecting, and serves it under
+`/pipewave`:
+
+```go title="backend/main.go"
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	pipewave "github.com/pipewave-dev/go-pkg"
+	pwPubsub "github.com/pipewave-dev/go-pkg/export/adapters/pubsub/valkey"
+	pwQueue "github.com/pipewave-dev/go-pkg/export/adapters/queue/valkey"
+	pwRepo "github.com/pipewave-dev/go-pkg/export/adapters/repo/postgresql"
+	pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+func main() {
+	// 1. Create the module. New connects to Postgres and Valkey and panics if it cannot.
+	pw := pipewave.New(pipewave.PipewaveConfig{
+		ConfigStore:       pipewave.ConfigFromStruct(config()),
+		RepositoryFactory: pwRepo.PostgresRepo,
+		QueueFactory:      pwQueue.QueueValkey,
+		PubsubFactory:     pwPubsub.PubsubValkey,
+	})
+
+	// 2. Tell Pipewave who is connecting and what to do with their messages.
+	pw.SetFns(&pwTypes.Fns{
+		InspectToken:  inspectToken,
+		HandleMessage: &chatHandler{pw: pw},
+	})
+
+	// 3. Mount it in your own HTTP server, here under /pipewave.
+	server := &http.Server{
+		Addr:    ":8080",
+		Handler: http.StripPrefix("/pipewave", pw.Mux()),
+	}
+	// New returns shortly before the module accepts connections. Wait for it, so that
+	// no client connects too early.
+	for !pw.IsHealthy() {
+		time.Sleep(50 * time.Millisecond)
+	}
+	go func() {
+		log.Println("listening on http://localhost:8080/pipewave")
+		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+
+	// 4. On Ctrl+C, stop accepting requests first, then close the sessions.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+	log.Println("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = server.Shutdown(shutdownCtx)
+	pw.Shutdown()
+}
+
+// Only settings without a usable default are listed. The passwords match docker-compose.yml.
+func config() pwTypes.EnvType {
+	return pwTypes.EnvType{
+		Info:          &pwTypes.InfoT{Env: "development"},
+		AutoMigration: true, // create the tables on first start
+		AnonymousInstance: &pwTypes.AnonymousInstanceT{
+			Secret: "dev-only-secret", // same value on every replica
+		},
+		Cors: &pwTypes.CorsT{
+			Enabled:      true,
+			RegexOrigins: []string{`http://localhost:\d+`}, // the Vite dev server
+		},
+		Valkey: &pwTypes.ValkeyT{
+			PrimaryAddress: "localhost:29105",
+			ReplicaAddress: "localhost:29105",
+			Password:       "veryStrongP@ssw0rd",
+		},
+		Postgres: &pwTypes.PostgresT{
+			Host:     "localhost",
+			Port:     29106,
+			DBName:   "postgres",
+			User:     "postgres",
+			Password: "postgres",
+			SSLMode:  "disable",
+		},
+	}
+}
+
+// inspectToken decides who is connecting. THIS IS NOT AUTHENTICATION: the token is
+// the user name, so anyone can be anyone. A real application verifies a session or
+// a signed token here and returns an error when it is invalid.
+func inspectToken(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
+	// token is the raw Authorization header, "Bearer " included.
+	userID = strings.TrimSpace(strings.TrimPrefix(token, "Bearer "))
+	if userID == "" {
+		return "", false, nil, errors.New("missing token")
+	}
+	return userID, false, nil, nil
+}
+```
+
+<Callout type="warn" title="Not authentication">
+The examples take the access token as the user name, so anyone can be anyone. Replace that
+check before you use the code. See [Authentication](/docs/guides/authentication/).
+</Callout>
+
+## 3. Handle the messages
+
+The application defines its own message types. These are all of them:
+
+| Direction | Type | Payload |
+|---|---|---|
+| browser to server | `CHAT_SEND_MSG` | `to_user_id`, `content` |
+| server to browser, as the reply | `CHAT_SEND_MSG` | `ok`, `reason` |
+| server to browser | `CHAT_INCOMING_MSG` | `from_user_id`, `content`, `timestamp` |
+| browser to server | `CHAT_TYPING` | `to_user_id` |
+| server to browser | `CHAT_USER_TYPING` | `from_user_id` |
+
+Payloads are bytes to Pipewave. This tutorial encodes them with msgpack; JSON works just as
+well.
+
+```go title="backend/handler.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	pipewave "github.com/pipewave-dev/go-pkg"
+	pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+	"github.com/vmihailenco/msgpack/v5"
+)
+
+const (
+	// Client -> server. CHAT_SEND_MSG is also the type of its reply, see sendMessage.
+	MsgTypeSend   = "CHAT_SEND_MSG"
+	MsgTypeTyping = "CHAT_TYPING"
+
+	// Server -> client.
+	MsgTypeIncoming   = "CHAT_INCOMING_MSG"
+	MsgTypeUserTyping = "CHAT_USER_TYPING"
+)
+
+type (
+	SendRequest struct {
+		ToUserID string `msgpack:"to_user_id"`
+		Content  string `msgpack:"content"`
+	}
+	SendReply struct {
+		OK     bool   `msgpack:"ok"`
+		Reason string `msgpack:"reason"` // why it failed, empty when OK
+	}
+	IncomingMessage struct {
+		FromUserID string `msgpack:"from_user_id"`
+		Content    string `msgpack:"content"`
+		Timestamp  int64  `msgpack:"timestamp"` // Unix seconds
+	}
+	TypingRequest struct {
+		ToUserID string `msgpack:"to_user_id"`
+	}
+	UserTyping struct {
+		FromUserID string `msgpack:"from_user_id"`
+	}
+)
+
+type chatHandler struct {
+	pw pipewave.ModuleDelivery // used to push messages to other users
+}
+
+func (h *chatHandler) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (outputType string, res []byte, err error) {
+	switch inputType {
+	case MsgTypeSend:
+		// Reply with the type of the request. The browser waits with sendWaitAck,
+		// which only accepts a reply of the same type.
+		reply := h.sendMessage(ctx, auth.UserID, data)
+		return MsgTypeSend, encode(reply), nil
+
+	case MsgTypeTyping:
+		h.forwardTyping(ctx, auth.UserID, data)
+		return "", nil, nil // no reply
+
+	default:
+		return "", nil, fmt.Errorf("unsupported message type: %s", inputType)
+	}
+}
+
+func (h *chatHandler) sendMessage(ctx context.Context, from string, data []byte) SendReply {
+	var req SendRequest
+	if err := msgpack.Unmarshal(data, &req); err != nil {
+		return SendReply{Reason: "invalid payload"}
+	}
+
+	// A user counts as online until about a minute after the last heartbeat, because
+	// Pipewave keeps messages that long for a session that reconnects.
+	online, err := h.pw.Services().CheckOnline(ctx, req.ToUserID)
+	if err != nil {
+		slog.Error("check online", "error", err)
+		return SendReply{Reason: "server error"}
+	}
+	if !online {
+		// A real application would store the message here and deliver it later.
+		return SendReply{Reason: req.ToUserID + " is offline"}
+	}
+
+	// Reaches every session of the user, on whichever instance holds it.
+	err = h.pw.Services().SendToUser(ctx, req.ToUserID, MsgTypeIncoming, encode(IncomingMessage{
+		FromUserID: from, // from the verified token, never from the payload
+		Content:    req.Content,
+		Timestamp:  time.Now().Unix(),
+	}))
+	if err != nil {
+		slog.Error("send to user", "error", err)
+		return SendReply{Reason: "server error"}
+	}
+	return SendReply{OK: true}
+}
+
+func (h *chatHandler) forwardTyping(ctx context.Context, from string, data []byte) {
+	var req TypingRequest
+	if err := msgpack.Unmarshal(data, &req); err != nil {
+		return
+	}
+	// Losing a typing hint is harmless, so an error is only logged.
+	if err := h.pw.Services().SendToUser(ctx, req.ToUserID, MsgTypeUserTyping, encode(UserTyping{FromUserID: from})); err != nil {
+		slog.Error("send typing", "error", err)
+	}
+}
+
+func encode(v any) []byte {
+	b, err := msgpack.Marshal(v)
+	if err != nil {
+		panic(err) // only possible for types msgpack cannot encode
+	}
+	return b
+}
+```
+
+Two ways to answer appear in this file:
+
+- What `HandleMessage` **returns** goes back to the session that sent the message. Pipewave
+  marks it as the reply to that message.
+- **`SendToUser`** reaches somebody else: every session of that user, on any instance.
+
+Install the modules and start the backend:
+
+```bash
+go get github.com/pipewave-dev/go-pkg@%GO_VERSION%
+go mod tidy
+go run .
+```
+
+It prints `listening on http://localhost:8080/pipewave`. Leave it running.
+
+## 4. Create the frontend
+
+In a second terminal, in the `chat` directory:
+
+```bash
+npm create vite@latest frontend-react -- --template react-ts --no-interactive
+cd frontend-react
+npm install @pipewave/react@%SDK_VERSION% @msgpack/msgpack
+```
+
+Replace `src/App.tsx`. It shows two users side by side, each with its own connection:
+
+```tsx title="frontend-react/src/App.tsx"
+import { useState } from "react";
+import {
+  PipewaveDebugger,
+  PipewaveModuleConfig,
+  PipewaveProvider,
+} from "@pipewave/react";
+import { Chat } from "./Chat";
+
+// Two users on one page, so you can watch both sides. A real application has one
+// provider, for the signed-in user.
+const createConfig = (user: string) =>
+  new PipewaveModuleConfig({
+    backendEndpoint: "localhost:8080/pipewave", // no http:// or ws://
+    insecure: true, // use http and ws, for local development only
+    getAccessToken: async () => user, // this backend takes the token as the user name
+    getInstanceID: async () => sessionId(user),
+  });
+
+// Identifies this browser tab. Keeping it across reloads lets the server replay
+// messages that were sent while the tab was briefly gone. By default the SDK picks a
+// new id on every page load.
+function sessionId(user: string) {
+  const key = `chat-session-${user}`;
+  const id = sessionStorage.getItem(key) ?? crypto.randomUUID();
+  sessionStorage.setItem(key, id);
+  return id;
+}
+
+// Create configs once, at module scope: a new object means a new connection.
+const alice = createConfig("alice");
+const bob = createConfig("bob");
+
+export default function App() {
+  return (
+    <main>
+      <Panel user="alice" peer="bob" config={alice} />
+      <Panel user="bob" peer="alice" config={bob} />
+    </main>
+  );
+}
+
+function Panel(props: {
+  user: string;
+  peer: string;
+  config: PipewaveModuleConfig;
+}) {
+  const { user, peer, config } = props;
+  const [joined, setJoined] = useState(user === "alice"); // bob starts offline
+
+  return (
+    <section>
+      <h2>
+        {user}{" "}
+        <button onClick={() => setJoined(!joined)}>
+          {joined ? "Leave" : "Join"}
+        </button>
+      </h2>
+      {/* The SDK connects while a component that uses its hooks is mounted, and
+          disconnects 3 seconds after the last one is gone. */}
+      {joined && (
+        <PipewaveProvider config={config}>
+          <Chat peer={peer} />
+          <PipewaveDebugger
+            buttonLabel={`Debug ${user}`}
+            buttonPosition={
+              user === "alice"
+                ? { bottom: 20, left: 20 }
+                : { bottom: 20, right: 20 }
+            }
+            panelSide={user === "alice" ? "left" : "right"}
+          />
+        </PipewaveProvider>
+      )}
+    </section>
+  );
+}
+```
+
+## 5. Build the chat window
+
+Create `src/Chat.tsx`:
+
+```tsx title="frontend-react/src/Chat.tsx"
+import { useRef, useState } from "react";
+import { decode, encode } from "@msgpack/msgpack";
+import {
+  usePipewaveConnectionInfo,
+  usePipewaveMessage,
+  usePipewaveSend,
+  usePipewaveSendWaitAck,
+} from "@pipewave/react";
+
+interface Message {
+  id: string;
+  mine: boolean;
+  text: string;
+  time: Date;
+  status: "pending" | "sent" | "failed";
+  reason?: string;
+}
+
+const TICKS = { pending: "…", sent: "✓", failed: "✗" };
+
+export function Chat({ peer }: { peer: string }) {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [input, setInput] = useState("");
+  const [peerTyping, setPeerTyping] = useState(false);
+  const typingTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const lastTypingSent = useRef(0);
+
+  const { status, isConnected, isSuspended, resetRetryCount } =
+    usePipewaveConnectionInfo();
+  const { send } = usePipewaveSend();
+  const { sendWaitAck } = usePipewaveSendWaitAck(5000);
+
+  usePipewaveMessage("CHAT_INCOMING_MSG", async (data, id) => {
+    const msg = decode(data) as { content: string; timestamp: number };
+    setMessages((prev) => [
+      ...prev,
+      {
+        id,
+        mine: false,
+        text: msg.content,
+        time: new Date(msg.timestamp * 1000),
+        status: "sent",
+      },
+    ]);
+    setPeerTyping(false);
+  });
+
+  usePipewaveMessage("CHAT_USER_TYPING", async () => {
+    setPeerTyping(true);
+    clearTimeout(typingTimer.current);
+    typingTimer.current = setTimeout(() => setPeerTyping(false), 3000);
+  });
+
+  const sendMessage = async () => {
+    const text = input.trim();
+    if (!isConnected || !text) return;
+
+    const id = crypto.randomUUID();
+    setInput("");
+    setMessages((prev) => [
+      ...prev,
+      { id, mine: true, text, time: new Date(), status: "pending" },
+    ]);
+
+    // Resolves when the server replies to this id, or after the 5 second timeout.
+    // It never rejects.
+    const { ackOk, data } = await sendWaitAck({
+      id,
+      msgType: "CHAT_SEND_MSG",
+      data: encode({ to_user_id: peer, content: text }),
+    });
+    const reply =
+      ackOk && data
+        ? (decode(data) as { ok: boolean; reason: string })
+        : { ok: false, reason: "no reply from the server" };
+
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.id === id
+          ? { ...msg, status: reply.ok ? "sent" : "failed", reason: reply.reason }
+          : msg,
+      ),
+    );
+  };
+
+  const handleInput = (text: string) => {
+    setInput(text);
+    // At most one typing hint per second.
+    if (!isConnected || Date.now() - lastTypingSent.current < 1000) return;
+    lastTypingSent.current = Date.now();
+    send({
+      id: crypto.randomUUID(),
+      msgType: "CHAT_TYPING",
+      data: encode({ to_user_id: peer }),
+    }).catch(console.error);
+  };
+
+  return (
+    <>
+      <p className="status">
+        {status} {isSuspended && <button onClick={resetRetryCount}>Retry</button>}
+      </p>
+
+      <ul className="messages">
+        {messages.map((msg) => (
+          <li key={msg.id} className={msg.mine ? "mine" : ""}>
+            <span>{msg.text}</span>
+            <small>
+              {msg.time.toLocaleTimeString()}
+              {msg.mine && ` ${TICKS[msg.status]}`}
+              {msg.status === "failed" && ` ${msg.reason}`}
+            </small>
+          </li>
+        ))}
+      </ul>
+      <p className="status">{peerTyping && `${peer} is typing…`}</p>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void sendMessage();
+        }}
+      >
+        <input
+          value={input}
+          onChange={(e) => handleInput(e.target.value)}
+          placeholder={`Message ${peer}`}
+        />
+        <button disabled={!isConnected || !input.trim()}>Send</button>
+      </form>
+    </>
+  );
+}
+```
+
+The tick comes from `sendWaitAck`. It sends the message and waits for a reply that has the
+**same type** and refers to the same `id`. That is why the backend answers `CHAT_SEND_MSG`
+with `CHAT_SEND_MSG`. With another type, the call would always run into its timeout.
+
+Replace `src/index.css`:
+
+```css title="frontend-react/src/index.css"
+:root {
+  font-family: system-ui, sans-serif;
+  color-scheme: light dark;
+}
+
+main {
+  display: flex;
+  gap: 2rem;
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+section {
+  flex: 1;
+}
+
+.status {
+  min-height: 1.5em;
+  color: gray;
+}
+
+.messages {
+  height: 20rem;
+  margin: 0;
+  padding: 1rem;
+  overflow-y: auto;
+  border: 1px solid gray;
+  border-radius: 8px;
+  list-style: none;
+}
+
+.messages li {
+  margin-bottom: 0.5rem;
+}
+
+.messages .mine {
+  text-align: right;
+}
+
+.messages small {
+  display: block;
+  color: gray;
+}
+
+form {
+  display: flex;
+  gap: 0.5rem;
+}
+
+form input {
+  flex: 1;
+  padding: 0.5rem;
+}
+```
+
+## 6. Try it
+
+```bash
+npm run dev
+```
+
+Open http://localhost:5173.
+
+1. Send a message as alice. It shows `✗ bob is offline`, because bob has not joined.
+2. Click **Join** on bob and send again. The message arrives and shows `✓`. While you type,
+   bob sees *alice is typing…*
+3. Click **Leave** on bob, wait 5 seconds and send a message. It shows `✓`, although bob is
+   gone. Click **Join** again: the message arrives now.
+4. Click **Leave** and wait a bit more than a minute, then send. Bob is offline again.
+
+Step 3 works because Pipewave keeps messages for a session that lost its connection, and
+`getInstanceID` lets bob return as the same session. Pipewave counts the user as online
+during that time, about a minute after the last heartbeat. See
+[Reconnect and replay](/docs/architecture/reconnect-replay/).
+
+Do not duplicate the browser tab. The copy gets the same `sessionStorage`, so both tabs use one
+session and keep disconnecting each other. For your own app, use the
+[instance ID code](/docs/sdk/core/#instance-id) that avoids this.
+
+<Callout type="info" title="What the tick means">
+`✓` means that the server accepted the message for a user who counts as online. It does not
+prove that the message was shown or read, and Pipewave is not a message store. If bob never
+returns, the message is lost. Save messages in your own database when they must not get lost.
+</Callout>
+
+## Next steps
+
+- [Authentication](/docs/guides/authentication/): replace the token check in `inspectToken`
+- [Acknowledgements](/docs/guides/acknowledgements/): learn whether a message reached the browser
+- [Delivery guarantees](/docs/architecture/delivery-guarantees/): when messages can get lost or repeated
+- [Hooks demo](/docs/examples/hooks/): run several instances

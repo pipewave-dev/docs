@@ -1,0 +1,52 @@
+---
+title: Examples
+description: Five small applications for Pipewave, covering echo, chat and every React hook, in embedded Go and in server mode with Node.js. Which to read first, what each teaches, ports.
+---
+
+The [example repository](https://github.com/pipewave-dev/example) has five complete
+applications. Start with echo in the mode you plan to use, then pick the one that is
+closest to what you build.
+
+| Example | Mode | What it teaches |
+|---|---|---|
+| [Echo](/docs/examples/echo/) | Embedded Go | **First, if you write Go.** Connect, send and receive, in React, Vue and plain TypeScript |
+| [Echo with pipewave-server](/docs/examples/echo-server/) | Server | **First, for any other language.** The same app with a Node.js backend and signed webhooks |
+| [Chat from scratch](/docs/examples/chat/) | Embedded Go | A step-by-step tutorial: sending to another user, delivery ticks, typing hints, replay |
+| [Hooks demo](/docs/examples/hooks/) | Embedded Go | Every React hook, server push, lifecycle hooks, several instances behind nginx |
+| [Hooks demo with pipewave-server](/docs/examples/hooks-server/) | Server | The same demo with the admin REST API, plus acknowledged server push |
+
+Not sure about the mode? See [Choosing a mode](/docs/modes/choosing-a-mode/).
+
+<Callout type="warn" title="Not authentication">
+The examples take the access token as the user name, so anyone can be anyone. Replace that
+check before you use the code. See [Authentication](/docs/guides/authentication/).
+</Callout>
+
+## Get the code
+
+```bash
+git clone https://github.com/pipewave-dev/example.git pipewave-example
+cd pipewave-example
+```
+
+You need Docker with Compose, Node.js 22.12 or newer, and pnpm. Embedded echo and chat also
+need Go 1.25.5 or newer.
+
+## Ports
+
+| Example | Browser connects to | Other ports | Frontend |
+|---|---|---|---|
+| Echo | 8080 | 29103 Valkey, 29104 PostgreSQL | 5173 |
+| Echo with pipewave-server | 8080 | 8081 admin API, 9000 backend | 5173 |
+| Chat | 8080 | 29105 Valkey, 29106 PostgreSQL | 5173 |
+| Hooks demo | 8081 | | 5173 |
+| Hooks demo with pipewave-server | 8082 | 8083 admin API, 9000 backend | 5173 |
+
+Some ports are shared, so stop one example before you start another. When 5173 is taken,
+Vite picks the next free port and prints it.
+
+## Versions
+
+Each example pins the exact version of the Go module and the npm packages it was tested
+with. If you change one side, change the other too: both must speak the same
+[wire protocol](/docs/reference/compatibility/).

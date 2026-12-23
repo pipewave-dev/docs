@@ -1,0 +1,199 @@
+---
+title: "Example: hooks demo with pipewave-server"
+description: Push messages from a Node.js backend through the pipewave-server admin REST API, react to connection webhooks, and wait for an acknowledgement from the browser.
+---
+
+This is the [hooks demo](/docs/examples/hooks/) in server mode. It adds what the
+[echo example](/docs/examples/echo-server/) leaves out: the backend calls Pipewave, to push
+messages, to list sessions, and to learn whether a message arrived.
+
+<Mermaid chart={`graph LR
+  B[Browser] -- "WebSocket, port 8082" --> P[pipewave-server]
+  P -- "webhooks, port 9000" --> A[Node.js backend]
+  A -- "admin REST API, port 8083" --> P`} />
+
+Source: [pw-server-example/02-hooks-demo](https://github.com/pipewave-dev/example/tree/main/pw-server-example/02-hooks-demo)
+
+## Run it
+
+Ports 8082, 8083 and 9000 must be free. The first start builds the
+[server image](/docs/examples/echo-server/#the-server-image). In the
+[example repository](/docs/examples/#get-the-code), use three terminals:
+
+```bash
+cd pw-server-example/02-hooks-demo/infra
+docker compose up -d --wait   # pipewave-server, PostgreSQL and Valkey
+```
+
+```bash
+cd pw-server-example/02-hooks-demo/backend
+pnpm install
+pnpm dev
+```
+
+```bash
+cd pw-server-example/02-hooks-demo/frontend
+pnpm install
+pnpm dev
+```
+
+Open the printed URL and mount the cards. Cards 1 to 8 are described on the
+[embedded page](/docs/examples/hooks/#the-cards). Card 9 exists only here.
+
+<Callout type="warn" title="Not authentication">
+The examples take the access token as the user name, so anyone can be anyone. Replace that
+check before you use the code. See [Authentication](/docs/guides/authentication/).
+</Callout>
+
+## Calling Pipewave from the backend
+
+The admin API takes JSON and an API key. Payloads are base64, because they may hold any
+bytes:
+
+```ts title="backend/src/admin.ts"
+export interface Session {
+  instance_id: string;
+  holder_id: string; // the pipewave-server replica that holds the connection
+  connection_type: string;
+  status: string;
+  connected_at: string;
+}
+
+/** The part of the pipewave-server admin REST API that this example uses. */
+export class AdminClient {
+  constructor(
+    private readonly baseUrl: string,
+    private readonly apiKey: string,
+  ) {}
+
+  /** Sends to every session of the user. */
+  async sendToUser(userId: string, msgType: string, payload: string): Promise<void> {
+    await this.request("POST", "/api/v1/messages/user", {
+      user_id: userId,
+      msg_type: msgType,
+      payload: Buffer.from(payload).toString("base64"),
+    });
+  }
+
+  /**
+   * Sends to one session and waits until its SDK confirms that the message arrived.
+   * Resolves to false on timeout, and at once when the session does not exist.
+   */
+  async sendToSessionWithAck(
+    userId: string,
+    instanceId: string,
+    msgType: string,
+    payload: string,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    const body = await this.request<{ acked: boolean }>("POST", "/api/v1/messages/session", {
+      user_id: userId,
+      instance_id: instanceId,
+      msg_type: msgType,
+      payload: Buffer.from(payload).toString("base64"),
+      ack_timeout_ms: timeoutMs,
+    });
+    return body.acked;
+  }
+
+  async getSessions(userId: string): Promise<Session[]> {
+    const body = await this.request<{ sessions: Session[] | null }>("GET", `/api/v1/sessions/${encodeURIComponent(userId)}`);
+    return body.sessions ?? [];
+  }
+
+  private async request<T>(method: string, path: string, body?: object): Promise<T> {
+    const res = await fetch(this.baseUrl + path, {
+      method,
+      headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(`${method} ${path}: HTTP ${res.status} ${await res.text()}`);
+    return (await res.json()) as T;
+  }
+}
+```
+
+This is all it takes to push without a request from the browser:
+
+```ts title="backend/src/index.ts"
+// Push a timestamp every 2 seconds. This needs no request from the browser.
+setInterval(() => {
+  const payload = `unix-ts: ${Math.floor(Date.now() / 1000)}`;
+  admin.sendToUser(DEMO_USER, "NEVER_STOP_CLOCK", payload).catch(console.error);
+}, 2000);
+```
+
+<Callout type="warn">
+The admin API can reach every user. Keep its port private and use a long random key.
+</Callout>
+
+## Reacting to connections
+
+`on_new_connection_established` and `on_close_connection` arrive after the fact. The backend
+acknowledges them at once, then reads the sessions and pushes the list:
+
+```ts title="backend/src/index.ts"
+// Pushes the list of sessions to all sessions of the user. The short delay lets
+// pipewave-server finish adding or removing the session first.
+function sessionsChanged(auth: Auth) {
+  setTimeout(async () => {
+    try {
+      const sessions = await admin.getSessions(auth.user_id);
+      const lines = sessions.map((s) =>
+        [auth.user_id, s.instance_id, s.holder_id, s.connection_type, s.status, s.connected_at].join(" | "),
+      );
+      await admin.sendToUser(auth.user_id, "SESSION_INFO_UPDATE", lines.join("\n"));
+    } catch (error) {
+      console.error(error);
+    }
+  }, 500);
+}
+```
+
+`on_close_connection` is sent for WebSocket sessions only, not for long polling.
+
+## Did the message arrive?
+
+A normal send returns as soon as Pipewave has accepted the message. With `ack_timeout_ms`,
+the call waits until the browser confirms. Mount card 9 and click both buttons:
+
+```text
+backend: this session: acked=true after 6 ms
+backend: a closed session: acked=false after 4 ms
+```
+
+```ts title="backend/src/index.ts"
+// Sends a notice and waits until the browser has it, then reports the outcome.
+async function runAckDemo(auth: Auth, target: string) {
+  const instanceId = target === "this session" ? auth.instance_id : "closed-session";
+  const started = Date.now();
+  try {
+    const acked = await admin.sendToSessionWithAck(
+      auth.user_id, instanceId, "NOTICE", "Your order has shipped.", 3000,
+    );
+    await admin.sendToUser(
+      auth.user_id, "ACK_RESULT", `${target}: acked=${acked} after ${Date.now() - started} ms`,
+    );
+  } catch (error) {
+    console.error(error);
+  }
+}
+```
+
+Three things to know:
+
+- The SDK confirms by itself, before your handler runs. `acked` means that the message
+  arrived, not that your code handled it.
+- `acked` is `false` at once when the session does not exist, and after the timeout when the
+  browser does not answer. In the second case the message may still have arrived.
+- The backend answers the `handle_message` webhook first and calls the API afterwards. A
+  webhook that waits for the browser would keep the browser waiting too.
+
+In embedded mode, the same feature is
+[`SendToSessionWithAck`](/docs/embedded/module-api/send-to-session-with-ack/). For replies to
+messages from the browser, see [Acknowledgements](/docs/guides/acknowledgements/).
+
+## Next
+
+- [Admin REST API](/docs/server/rest-admin-api/): broadcast, presence, disconnect
+- [Webhooks](/docs/server/webhook/)

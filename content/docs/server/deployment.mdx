@@ -1,139 +1,428 @@
 ---
-title: "Deploying pipewave-server"
-description: pipewave-server ships as a multi-stage container image and is deployable behind a load balancer without sticky sessions, given persisted session state and a shared database.
+title: "Deployment"
+description: Build and run the pipewave-server container, put it behind a reverse proxy with WebSocket and long polling, scale it to several replicas, monitor it, and check the current limits.
 ---
 
-`pipewave-server` builds as a container image intended for standard container
-orchestration. This page covers building and running the image, mounting
-configuration correctly, and the deployment topologies that work with Pipewave's
-persisted session model.
+A production setup has one or more `pipewave-server` containers, a Valkey server and a PostgreSQL
+database that all of them share, and a reverse proxy that terminates TLS. Browsers reach the client
+listener through the proxy. The admin API and the metrics stay on your private network.
 
-It also calls out common deployment pitfalls, such as configuration files needing to
-be mounted at the same path for every loader that reads them.
+<Mermaid chart={`flowchart LR
+  B[Browsers and apps] -->|HTTPS, WSS| P[Reverse proxy]
+  P -->|8080| S1[pipewave-server]
+  P -->|8080| S2[pipewave-server]
+  Y[Your backend] -->|8081 admin API| S1
+  S1 -->|callbacks| Y
+  S1 --- V[(Valkey)]
+  S2 --- V
+  S1 --- D[(PostgreSQL)]
+  S2 --- D
+  M[Prometheus] -->|9090| S1
+  M -->|9090| S2`} />
 
-## Container image
+## Listeners
 
-`pipewave-server` builds as a multi-stage image on a distroless `nonroot` base,
-`WORKDIR /home/nonroot`.
+| Port | Setting | Who may reach it |
+| --- | --- | --- |
+| 8080 | `SERVER.CLIENT_ADDR` | The internet, through your proxy. Token, WebSocket, long-polling and device endpoints |
+| 8081 | `SERVER.ADMIN_ADDR` | **Your backend only.** Admin API, protected by an API key, and `/healthz` |
+| 9090 | `METRICS.PORT` | **Prometheus only.** Off by default, no authentication |
+
+No listener speaks TLS. The server itself needs to reach Valkey, PostgreSQL and your callback URL,
+plus NATS or Google's push service when you use them.
+
+## Build the image
+
+There is no published image, so build it from the source at the version you use:
 
 ```bash
-docker build -t pipewave-server:dev .
+git clone --branch %GO_VERSION% https://github.com/pipewave-dev/go-pkg.git
+docker build -t %SERVER_IMAGE% go-pkg
 ```
 
-A ready `pipewave-server` service exists in the repo's `docker-compose.yml`.
+The image contains one static binary, runs as user id 65532 without root rights, and has no shell.
 
-## Mount the config at two paths
+## Create the signing key
 
-The single most common deployment trap. Startup reads the same `-config` path through
-two loaders that disagree about absolute paths:
+The server creates a [webhook signing key](/docs/server/webhook/#verify-the-signature) when none
+exists. Create it yourself instead: a key that lives inside a container is gone after an update, and
+several replicas need the same one.
 
-- `server/config.Load` splits directory and base name and reads the literal
-  `/etc/pipewave/config.yaml`.
-- `pipewave.ConfigFromYAML` joins the path onto `"."`, which strips the leading `/`
-  and resolves against the working directory — `/home/nonroot`, per the image's
-  `WORKDIR`.
+```bash
+openssl rand -base64 32 > webhook_ed25519.key
+chmod 644 webhook_ed25519.key # the container user must be able to read it
+```
 
-So one loader looks for `/etc/pipewave/config.yaml` and the other for
-`/home/nonroot/etc/pipewave/config.yaml`. Mount your config at both:
+This prints the public key for your backend, before any server runs:
+
+```js title="public-key.mjs"
+import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+const seed = Buffer.from(readFileSync(process.argv[2], 'utf8').trim(), 'base64');
+const key = createPrivateKey({
+  // Fixed PKCS #8 prefix for an Ed25519 private key, followed by the 32-byte seed.
+  key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
+  format: 'der',
+  type: 'pkcs8',
+});
+const { x } = createPublicKey(key).export({ format: 'jwk' });
+console.log(Buffer.from(x, 'base64url').toString('base64'));
+```
+
+```bash
+node public-key.mjs webhook_ed25519.key
+```
+
+The key file is a secret: whoever has it can forge callbacks.
+
+## Run with Docker Compose
+
+Save the [minimal configuration](/docs/server/configuration/#a-minimal-file) as `config.yaml` and set
+`BASE_URL` to your backend, for example `http://host.docker.internal:9000/pipewave/callback` when it
+runs on the same machine.
+
+```yaml title="compose.yaml"
+services:
+  pipewave:
+    image: %SERVER_IMAGE%
+    # A path relative to the image's working directory, /home/nonroot
+    command: ["-config", "config.yaml"]
+    volumes:
+      - ./config.yaml:/home/nonroot/config.yaml:ro
+      - ./webhook_ed25519.key:/home/nonroot/webhook_ed25519.key:ro
+    ports:
+      - "8080:8080" # client listener
+      - "127.0.0.1:8081:8081" # admin API, this machine only
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  valkey:
+    image: valkey/valkey:8.1-alpine
+    command: ["valkey-server", "--requirepass", "valkeypass"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-a", "valkeypass", "ping"]
+      interval: 2s
+      retries: 15
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pipewave
+      POSTGRES_PASSWORD: pipewave
+      POSTGRES_DB: pipewave
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pipewave -d pipewave"]
+      interval: 2s
+      retries: 15
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+volumes:
+  postgres-data:
+```
+
+```bash
+docker compose up -d
+curl -s http://localhost:8081/healthz
+# {"healthy":true}
+```
+
+<Callout type="warn" title="Mount the file in the working directory">
+The image starts with `-config /etc/pipewave/config.yaml` by default. That absolute path only works
+when the file is also present at `/home/nonroot/etc/pipewave/config.yaml`. The `command` above avoids
+the second mount.
+</Callout>
+
+## Database schema
+
+With `AUTO_MIGRATION: true` the server creates and upgrades its tables at startup. With `false` it
+only checks, and exits when the schema is missing or old. There is no separate migration command.
+
+On an **empty** database, start one replica first. When several start at the same moment, one of them
+can exit with a duplicate key error. It starts normally on the next try, so a restart policy also
+solves it.
+
+To control when the schema changes, run with `false`, and at upgrade time start **one** replica with
+`true` before you roll out the others. An older version does not start on a newer schema, so take a
+database backup if you may need to roll back.
+
+## Reverse proxy
+
+The proxy has four jobs: upgrade WebSockets, keep long polls open for more than 30 seconds, send all
+long-polling requests of one session to the same replica, and pass the client address on.
+
+```nginx title="nginx.conf"
+events {}
+
+http {
+  # WebSocket and token requests can go to any replica.
+  upstream pipewave {
+    least_conn;
+    server pipewave-1:8080;
+    server pipewave-2:8080;
+  }
+
+  # Long polling needs the same replica each time.
+  upstream pipewave_lp {
+    hash $http_x_pipewave_id consistent;
+    server pipewave-1:8080;
+    server pipewave-2:8080;
+  }
+
+  server {
+    listen 443 ssl;
+    server_name realtime.example.com;
+    ssl_certificate     /etc/nginx/tls/tls.crt;
+    ssl_certificate_key /etc/nginx/tls/tls.key;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr; # overwrites what the client sent
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    location = /gw {
+      proxy_pass http://pipewave;
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_read_timeout 120s;
+    }
+
+    location ~ ^/lp(-send)?$ {
+      proxy_pass http://pipewave_lp;
+      proxy_read_timeout 60s;
+      client_max_body_size 1m;
+    }
+
+    location = /issue-tmp-token { proxy_pass http://pipewave; }
+    location /api/v1/devices { proxy_pass http://pipewave; }
+    location / { return 404; }
+  }
+}
+```
+
+Then tell Pipewave where to find the client address:
 
 ```yaml
-volumes:
-  - ./config.yaml:/etc/pipewave/config.yaml:ro
-  - ./config.yaml:/home/nonroot/etc/pipewave/config.yaml:ro
-  - pipewave-server-data:/home/nonroot
+EXTRACT_HEADER:
+  IP_HEADER: "X-Real-IP"
 ```
 
-This bit the compose file too, and it is the first thing to check when writing your
-own Kubernetes manifest. These historically resolved to the same file only because
-there was no `WORKDIR` and cwd was `/`.
+With another proxy or a cloud load balancer, check these points:
 
-Two related details from the same compose file:
+- **Idle timeout above 30 s**, better 60 s or more. An empty long poll answers after 30 s, and an idle
+  WebSocket is pinged about every 20 to 30 s.
+- **Sticky routing for `/lp` and `/lp-send`**, keyed on the `X-Pipewave-ID` header.
+  [Sticky sessions](/docs/guides/sticky-sessions/) has recipes. WebSocket needs none.
+- **The client address header is overwritten**, not extended. Otherwise a client can pick its own
+  address and avoid the per-IP limits.
+- **CORS is left to Pipewave.** Set [`CORS`](/docs/server/configuration/#cors) there, and do not add
+  the headers a second time in the proxy.
 
-- `command:` re-passes `-config`, which overrides the value in `ENTRYPOINT`. Go's
-  `flag` package lets the later value win. That is intentional — it is how the
-  docker-overrides layer is added.
-- `extra_hosts: ["host.docker.internal:host-gateway"]` is needed on native Linux
-  Docker Engine to reach a callback backend on the host. Docker Desktop resolves that
-  name already.
+## Run several replicas
 
-`APP_`-prefixed environment overrides do not currently work for nested fields, despite
-being documented elsewhere. The env-var callback trims the `APP` prefix before
-converting double underscores to dots, leaving a stray leading underscore. Use config
-files for nested values.
+Replicas find each other through Valkey and the database. Any replica can take any admin API call and
+delivers to sessions on the others.
 
-## Signing key persistence
+| Must be the same on all replicas | Must differ |
+| --- | --- |
+| Valkey and database, `INFO.ENV`, `ANONYMOUS_INSTANCE.SECRET`, the signing key, `API_KEYS`, callback settings | `INFO.CONTAINER_ID`. Leave it out and each replica generates one |
 
-On first boot the server writes the Ed25519 signing key to
-`CALLBACKS.SIGNING_KEY_FILE` (default `webhook_ed25519.key`) in the working directory
-(`/home/nonroot`). Mount a named volume there so the key survives container
-recreation — otherwise every recreate rotates the key and existing receivers reject
-callbacks until they re-fetch the public key.
+- Rate limits, `MAX_CONNECTIONS` and the circuit breaker are counted **per replica**.
+- When a replica stops, its clients reconnect to another one. Messages to a single
+  [user](/docs/architecture/delivery-guarantees/) can be missed in that short window.
+- Each WebSocket uses a file descriptor. The server raises its own limit as far as the container
+  runtime allows and logs the result at startup as `fd_soft_limit`. Set
+  `ACTIVE_CONNECTION.MAX_CONNECTIONS` below it.
 
-## Migrations
+[Scaling](/docs/architecture/scaling/) explains how messages travel between replicas.
 
-`AUTO_MIGRATION: true` (and `RunMigration()`, which the binary always calls at boot)
-creates tables before listening. Boot is fatal on migration failure.
+## Health check
 
-There is a second fatal boot path: when `CALLBACKS.PING.ENABLED: true`, the boot check
-pings your callback backend once before serving, and a failure exits the process.
-Since `PING.BOOT_CHECK` is forced on whenever ping is enabled, you cannot opt out.
-Enabling ping therefore makes your backend a hard startup dependency of
-`pipewave-server`.
+`GET /healthz` on the admin port returns 200 or 503. It is 503 when any of these is true:
 
-## Backend health and shutdown
+- the server is starting or shutting down;
+- more tasks than `WORKER_POOL.UPPER_THRESHOLD` are waiting;
+- your backend was marked unhealthy, by failed pings or by `BREAKER_OPEN_SHUTDOWN`;
+- the pubsub transport has no connection to NATS.
 
-The server watches your callback backend and can act on it. This changes how the
-container behaves under an orchestrator, so it is worth configuring deliberately.
+Use it as a **readiness** check, because an unhealthy replica does not serve new WebSocket
+connections. Do not use it as a liveness check: when your backend is down, it would restart every
+replica and disconnect everyone. A TCP check on port 8080 is enough for liveness.
 
-### How "unhealthy" is decided
+It does **not** cover Valkey or the database, so monitor those separately. After a Valkey outage the
+server reconnects by itself. The third lost or failed Valkey subscription since the process started,
+however far apart they are, stops it with exit code 0, so use a restart policy that always
+restarts: `unless-stopped` or `always`, not `on-failure`.
 
-Either of these marks the backend unhealthy:
+### Kubernetes
 
-- **Consecutive ping failures** reach `CALLBACKS.PING.FAIL_THRESHOLD` (default `3`),
-  when ping is enabled.
-- **The circuit breaker stays open** for `CALLBACKS.BREAKER_OPEN_SHUTDOWN`. Disabled by
-  default (`0s`); set a duration to enable this path.
+```yaml title="pipewave.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pipewave
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: pipewave }
+  template:
+    metadata:
+      labels: { app: pipewave }
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: pipewave
+          image: registry.example.com/%SERVER_IMAGE%
+          args: ["-config", "config.yaml"]
+          ports:
+            - { name: client, containerPort: 8080 }
+            - { name: admin, containerPort: 8081 }
+            - { name: metrics, containerPort: 9090 }
+          readinessProbe:
+            httpGet: { path: /healthz, port: admin }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: client }
+          volumeMounts:
+            - { name: config, mountPath: /home/nonroot/config.yaml, subPath: config.yaml, readOnly: true }
+            - { name: config, mountPath: /home/nonroot/webhook_ed25519.key, subPath: webhook_ed25519.key, readOnly: true }
+      volumes:
+        - name: config
+          secret:
+            secretName: pipewave-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pipewave-client # the only one to expose through an ingress
+spec:
+  selector: { app: pipewave }
+  ports: [{ name: client, port: 8080, targetPort: client }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pipewave-admin
+spec:
+  selector: { app: pipewave }
+  ports: [{ name: admin, port: 8081, targetPort: admin }]
+```
 
-### What happens next
+```bash
+kubectl create secret generic pipewave-config \
+  --from-file=config.yaml --from-file=webhook_ed25519.key
+kubectl apply -f pipewave.yaml
+```
 
-| `CALLBACKS.UNHEALTHY_ACTION` | Behavior |
-|---|---|
-| `log-only` (default) | logs an error and keeps serving |
-| `shutdown` | logs, then shuts the server down through the normal graceful path |
+## Metrics and logs
 
-On the `shutdown` path the process exits with code `1`, not `0`. That distinction is
-what makes `restartPolicy: OnFailure` or systemd `Restart=on-failure` behave as you
-want — a backend-triggered shutdown reads as a failure, while an operator-initiated
-`SIGTERM` still exits `0`.
+```yaml
+METRICS:
+  ENABLED: true
+  PORT: 9090
+```
 
-### `/healthz` reflects your backend too
+```bash
+curl -s http://localhost:9090/metrics | grep ^pipewave_
+```
 
-`/healthz` is not just core health. It returns whether the core is healthy **and**
-either there is no extra health function or that extra health function also reports
-healthy, and `pipewave-server` wires that extra health function to the backend health
-monitor. So if your callback backend is unreachable, `/healthz` returns 503 even
-though the pipewave core is completely fine.
+Scrape every replica, since each reports only its own connections. Good first alerts are
+`pipewave_callback_breaker_open` at 1, a rising `rate(pipewave_callback_errors_total[5m])` and a rising
+`rate(pipewave_callback_dropped_total[5m])`. [Observability](/docs/guides/observability/) lists every
+metric and covers tracing.
 
-Plan probes accordingly:
+Logs go to standard error as text. Watch for `async queue full`, `dropping event after max retries`
+and `backend marked unhealthy`.
 
-- As a **readiness** probe this is usually what you want — stop sending traffic to a
-  pod that cannot reach its backend.
-- As a **liveness** probe it is dangerous. A backend outage will fail every pod's
-  liveness check at once and put the whole deployment into a restart loop, even though
-  restarting fixes nothing.
+## React to an unhealthy backend
 
-## Key rotation
+When your backend is down, clients cannot log in. By default Pipewave notices only through failing
+callbacks. Turn on pings to detect it early:
 
-Rotating the signing key means replacing the key file (or volume), then re-fetching
-the public key in every receiver from `GET /api/v1/webhook/public-key`.
+```yaml
+SERVER:
+  CALLBACKS:
+    PING:
+      ENABLED: true
+    UNHEALTHY_ACTION: "log-only"
+```
 
-## Graceful shutdown
+- The first ping is sent at startup, and the server **exits** if it fails. Your backend becomes a
+  startup dependency.
+- After `PING.FAIL_THRESHOLD` failures in a row, `/healthz` returns 503. The next successful ping
+  restores it.
+- With `UNHEALTHY_ACTION: shutdown` the server also shuts down, with exit code 1. That disconnects
+  every client, so it only helps when something else takes over.
 
-On `SIGINT`/`SIGTERM`: HTTP servers stop accepting, then the core drains
-(`Shutdown()`), then the in-memory async webhook queue flushes best-effort — a 30s
-overall deadline.
+The ping goes to [its own path](/docs/server/webhook/#the-ping-event).
 
-## Not yet supported
+## Schedule the cleanup
 
-By design, these are not yet supported: Prometheus `/metrics`, single-port mode, and a
-durable (Valkey-backed) async retry queue.
+Pipewave does not remove leftovers of crashed replicas, expired messages or stale push devices by
+itself. Call the cleanup endpoint from **one** place, for example every 15 minutes with cron:
+
+```text
+*/15 * * * * curl -fsS -X POST -H "Authorization: Bearer <api key>" http://localhost:8081/api/v1/maintenance/cleanup
+```
+
+## Stop and update
+
+On `SIGTERM` the server stops accepting requests, waits for running ones, closes the WebSockets and
+sends queued events. It allows itself 30 s for this, and an open long poll can use all of it, so give
+the container 60 s before it is killed. Clients reconnect to another replica by themselves.
+
+To **rotate the signing key**: add the new public key to your backend next to the old one, replace the
+key file on all replicas, restart them, then remove the old public key. The
+[sample receivers](/docs/server/webhook/#a-complete-receiver) accept several keys.
+
+To **rotate an API key**: add the new key to `API_KEYS`, restart, switch your backend, then remove the
+old key and restart again.
+
+## Production checklist
+
+- [ ] The proxy terminates TLS, and only port 8080 is reachable from the internet
+- [ ] `API_KEYS`, `ANONYMOUS_INSTANCE.SECRET` and the passwords are long random values from a secret store
+- [ ] Callback signatures are verified, and old envelopes rejected
+- [ ] All replicas share one signing key, one anonymous secret and one `INFO.ENV`
+- [ ] `/lp` and `/lp-send` are sticky, and the idle timeout is above 30 s
+- [ ] `EXTRACT_HEADER.IP_HEADER` is set, and the proxy overwrites that header
+- [ ] `CORS` lists your frontend origins
+- [ ] `/healthz` is a readiness check, not a liveness check
+- [ ] The restart policy always restarts, and the grace period is 60 s
+- [ ] Metrics are scraped, and the breaker has an alert
+- [ ] The cleanup runs on a schedule
+- [ ] The database is PostgreSQL
+
+## Current limits
+
+Known limits of this pre-release:
+
+| Limit | What to do |
+| --- | --- |
+| **DynamoDB is not ready for use.** Users are reported as offline while connected, messages are not replayed after a reconnect, and anonymous sessions cannot connect | Use PostgreSQL |
+| **`AUTO_MIGRATION: false` cannot create or upgrade the schema.** The server exits instead | Start one replica with `true` first |
+| Environment variables do not override configuration keys | Use an override file |
+| `BREAKER_OPEN_SHUTDOWN` does not trigger while clients keep connecting, because each failed attempt restarts its timer | Use `PING` to detect a backend outage |
+| `on_close_connection` is not sent for long-polling sessions | Ask the presence endpoint |
+| Asynchronous webhooks wait in memory and are lost on a restart | Use the [pubsub transport](/docs/server/pubsub/) |
+| After about 2 minutes without NATS the pubsub transport does not reconnect | Restart the server |
+| Long polling works only with sticky routing | Route on `X-Pipewave-ID` |
+| The admin API has no request size limit | Keep the port private |
+| Valkey connections cannot use TLS, ACL users or cluster mode | Keep Valkey on a private network |
+
+## Related
+
+- [Configuration](/docs/server/configuration/)
+- [Troubleshooting](/docs/troubleshooting/)
+- [Scaling](/docs/architecture/scaling/)

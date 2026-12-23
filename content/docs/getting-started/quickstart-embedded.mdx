@@ -1,172 +1,471 @@
 ---
 title: "Quickstart: embedded mode"
-description: Install github.com/pipewave-dev/go-pkg, implement the InspectToken and HandleMessage callbacks, and mount Pipewave's handler in your existing Go HTTP server in about five minutes.
+description: Build a Go server with Pipewave inside it and a React or vanilla page that sends a message, gets a reply, and receives a push from the server.
 ---
 
-This quickstart gets a Go backend accepting real-time connections through Pipewave's
-embedded mode, where Pipewave runs as a library inside your own process rather than as
-a separate service.
+In this quickstart you build one Go program that serves Pipewave, and one web page that
+connects to it. At the end the page shows a reply to a message you sent, and a message
+the server pushed on its own.
 
-You will install the Go package, wire up authentication and message handling, and mount
-the resulting `http.ServeMux` alongside your existing routes.
+Not writing Go? Use the [server mode quickstart](/docs/getting-started/quickstart-server/).
 
-## Installation
+## Before you start
 
-> Source code: [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg)
+You need:
+
+- Go 1.25.5 or newer
+- Node.js 22.12 or newer, for the Vite dev server
+- Docker with Compose v2, for PostgreSQL and Valkey
+
+Commands on this page use version placeholders. Replace `%GO_VERSION%` and
+`%SDK_VERSION%` with the versions from
+[Installation](/docs/getting-started/installation/#find-the-current-versions).
+
+<Steps>
+<Step>
+
+### Create the project
 
 ```bash
-go get github.com/pipewave-dev/go-pkg
+mkdir pipewave-quickstart
+cd pipewave-quickstart
+mkdir backend
 ```
 
-## Minimal Setup
+</Step>
+<Step>
 
-```go
-package main
+### Start PostgreSQL and Valkey
 
-import (
-    "context"
-    "fmt"
-    "net/http"
-    "time"
+Pipewave always needs both, even with one server. Create `compose.yaml` in
+`pipewave-quickstart`:
 
-    pipewave "github.com/pipewave-dev/go-pkg"
-    pwPubsub "github.com/pipewave-dev/go-pkg/export/adapters/pubsub/valkey"
-    pwQueue "github.com/pipewave-dev/go-pkg/export/adapters/queue/valkey"
-    pwRepo "github.com/pipewave-dev/go-pkg/export/adapters/repo/postgresql"
-    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
-)
-
-func main() {
-    pw := pipewave.New(pipewave.PipewaveConfig{
-        ConfigStore: pipewave.ConfigFromStruct(pwTypes.EnvType{
-            Info: &pwTypes.InfoT{
-                Env:         "development",
-                ContainerID: "local-1",
-            },
-            AutoMigration: true,
-            AnonymousInstance: &pwTypes.AnonymousInstanceT{
-                Secret: "change-me-in-production",
-            },
-            Cors: &pwTypes.CorsT{
-                Enabled:        true,
-                ExactlyOrigins: []string{"http://localhost:5173"},
-            },
-            PingChecker: &pwTypes.PingCheckerT{
-                PingIdleAfter: 15 * time.Second,
-                PongTimeout:   5 * time.Second,
-            },
-            Valkey: &pwTypes.ValkeyT{
-                PrimaryAddress: "localhost:6379",
-            },
-            Postgres: &pwTypes.PostgresT{
-                CreateTables: true,
-                Host:         "localhost",
-                Port:         5432,
-                DBName:       "pipewave",
-                User:         "pipewave",
-                Password:     "pipewave",
-                SSLMode:      "disable",
-            },
-        }),
-        RepositoryFactory: pwRepo.PostgresRepo,
-        QueueFactory:      pwQueue.QueueValkey,
-        PubsubFactory:     pwPubsub.PubsubValkey,
-    })
-
-    pw.SetFns(&pwTypes.Fns{
-        InspectToken: func(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
-            if token == "" {
-                return "", false, nil, fmt.Errorf("missing token")
-            }
-            return token, false, nil, nil
-        },
-        HandleMessage: &myHandler{i: pw},
-    })
-
-    server := &http.Server{
-        Addr:    ":8080",
-        Handler: pw.Mux(),
-    }
-    server.ListenAndServe()
-}
-```
-
-> All three factories (`RepositoryFactory`, `QueueFactory`, `PubsubFactory`) are required — passing `nil` for any of them panics at startup. `AnonymousInstance.Secret` is also required and must be **identical across all replicas**, because an anonymous session minted by one replica has to verify on whichever replica handles the next request.
-
-## Configuration Highlights
-
-`go-pkg` adds a few important runtime concepts you should account for in production:
-
-- `INFO.CONTAINER_ID` identifies the current instance for targeted routing and ACK return paths (auto-generated when omitted)
-- `AUTO_MIGRATION` controls whether Pipewave creates or verifies backing storage on startup
-- `ACTIVE_CONNECTION` controls reconnect window behavior, including pending-message TTL
-- `PING_CHECKER` controls server-driven ping/pong liveness detection
-- `OTEL.LOG_LEVEL` controls observability verbosity
-
-See [Configuration](/docs/embedded/configuration/) for the full operational model.
-
-## Infrastructure
-
-For horizontally scaled deployments, Pipewave uses:
-
-- **PostgreSQL or DynamoDB** for active-connection and pending-message state
-- **Valkey/Redis-compatible pub/sub** for cross-container signaling
-
-You can run PostgreSQL and Valkey locally with Docker Compose:
-
-```yaml
+```yaml title="compose.yaml"
 services:
   valkey:
-    image: valkey/valkey:latest
+    image: valkey/valkey:8-alpine
     ports:
-      - "6379:6379"
+      - "26379:6379"
 
   postgres:
     image: postgres:16-alpine
-    ports:
-      - "5432:5432"
     environment:
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_USER: pipewave
+      POSTGRES_PASSWORD: pipewave
+      POSTGRES_DB: pipewave
+    ports:
+      - "25432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pipewave -d pipewave"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
 ```
 
-## Mount onto an Existing Server
+The host ports are unusual on purpose, so they do not clash with a database you already
+run. Start both and wait until they are ready:
 
-If your app already has an `http.ServeMux` or router, you can mount Pipewave under a sub-path using `http.StripPrefix`:
+```bash
+docker compose up -d --wait
+```
 
-```go
+</Step>
+<Step>
+
+### Write the backend
+
+Create `backend/main.go`:
+
+```go title="backend/main.go"
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	pipewave "github.com/pipewave-dev/go-pkg"
+	pwPubsub "github.com/pipewave-dev/go-pkg/export/adapters/pubsub/valkey"
+	pwQueue "github.com/pipewave-dev/go-pkg/export/adapters/queue/valkey"
+	pwRepo "github.com/pipewave-dev/go-pkg/export/adapters/repo/postgresql"
+	pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+// inspectToken tells Pipewave who is connecting. token is the raw Authorization
+// header, so remove the "Bearer " prefix first.
+//
+// This demo uses the token as the user id. That is not authentication: verify a
+// real session or JWT here.
+func inspectToken(_ context.Context, token string, _ http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
+	userID = strings.TrimPrefix(token, "Bearer ")
+	if userID == "" {
+		return "", false, nil, errors.New("missing token")
+	}
+	return userID, false, nil, nil
+}
+
+type messageHandler struct{}
+
+// HandleMessage runs for every message a client sends. What it returns goes back
+// to the session that sent the message.
+func (messageHandler) HandleMessage(_ context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (outputType string, res []byte, err error) {
+	log.Printf("%s sent %s: %s", auth.UserID, inputType, data)
+
+	switch inputType {
+	case "ECHO":
+		return "ECHO_REPLY", data, nil
+	default:
+		return "", nil, errors.New("unknown message type")
+	}
+}
+
 func main() {
-    pw := pipewave.New(pipewave.PipewaveConfig{ /* ... */ })
-    pw.SetFns(&pwTypes.Fns{ /* ... */ })
+	pw := pipewave.New(pipewave.PipewaveConfig{
+		ConfigStore: pipewave.ConfigFromStruct(pwTypes.EnvType{
+			Info:          &pwTypes.InfoT{Env: "development"},
+			AutoMigration: true, // create the tables on first start
+			AnonymousInstance: &pwTypes.AnonymousInstanceT{
+				Secret: "dev-only-secret",
+			},
+			Cors: &pwTypes.CorsT{
+				Enabled:        true,
+				ExactlyOrigins: []string{"http://localhost:5173"},
+			},
+			Valkey: &pwTypes.ValkeyT{PrimaryAddress: "localhost:26379"},
+			Postgres: &pwTypes.PostgresT{
+				Host:     "localhost",
+				Port:     25432,
+				DBName:   "pipewave",
+				User:     "pipewave",
+				Password: "pipewave",
+				SSLMode:  "disable",
+			},
+		}),
+		RepositoryFactory: pwRepo.PostgresRepo,
+		QueueFactory:      pwQueue.QueueValkey,
+		PubsubFactory:     pwPubsub.PubsubValkey,
+	})
 
-    mux := http.NewServeMux()
-    mux.HandleFunc("/api/health", healthHandler)
-    mux.HandleFunc("/api/users", usersHandler)
+	pw.SetFns(&pwTypes.Fns{
+		InspectToken:  inspectToken,
+		HandleMessage: messageHandler{},
+	})
 
-    mux.Handle("/ws/", http.StripPrefix("/ws", pw.Mux()))
+	mux := http.NewServeMux()
 
-    server := &http.Server{
-        Addr:    ":8080",
-        Handler: mux,
-    }
-    server.ListenAndServe()
+	// Browsers connect here. The prefix must match in both places.
+	mux.Handle("/pipewave/", http.StripPrefix("/pipewave", pw.Mux()))
+
+	// Your own route. It pushes the request body to every session of a user.
+	mux.HandleFunc("POST /notify/{user}", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			http.Error(w, "body too large", http.StatusBadRequest)
+			return
+		}
+		if aErr := pw.Services().SendToUser(r.Context(), r.PathValue("user"), "NOTIFICATION", body); aErr != nil {
+			http.Error(w, aErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	server := &http.Server{Addr: ":8080", Handler: mux}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Println("listening on http://localhost:8080")
+		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = server.Shutdown(shutdownCtx)
+	pw.Shutdown() // hands sessions over, then closes the storage connections
 }
 ```
 
-> The prefix you strip (`/ws`) must match the path registered on the mux (`/ws/`). Pipewave's internal routes will then be resolved relative to that prefix.
+Install Pipewave and run the server:
 
-Update the frontend `PipewaveProvider` to point to the new path:
-
-```tsx
-const config = new PipewaveModuleConfig({
-    backendEndpoint: '<your-api-url>/ws',
-    insecure: true,
-    getAccessToken: async () => accessToken.value,
-})
+```bash
+cd backend
+go mod init example.com/pipewave-quickstart
+go get github.com/pipewave-dev/go-pkg@%GO_VERSION%
+go mod tidy
+go run .
 ```
 
-## What's Next
+The first build downloads the modules and takes a moment. Then it prints:
 
-- Configure [InspectToken](/docs/embedded/inspect-token/) for your auth system
-- Implement [HandleMessage](/docs/embedded/handle-message/) for your business logic
-- Use the [Module API](/docs/embedded/module-api/send-to-user/) to push messages from your backend
-- Browse working examples at [github.com/pipewave-dev/example](https://github.com/pipewave-dev/example)
+```text
+listening on http://localhost:8080
+```
+
+Leave it running.
+
+</Step>
+<Step>
+
+### Create the web page
+
+Open a second terminal in `pipewave-quickstart`.
+
+<Tabs items={['React', 'Vanilla']}>
+<Tab value="React">
+
+<Tabs items={['npm', 'pnpm']}>
+<Tab value="npm">
+
+```bash
+npm create vite@latest web -- --template react-ts --no-interactive
+cd web
+npm install
+npm install @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="pnpm">
+
+```bash
+pnpm create vite@latest web --template react-ts --no-interactive
+cd web
+pnpm install
+pnpm add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+</Tabs>
+
+Replace everything in `web/src/App.tsx`:
+
+```tsx title="web/src/App.tsx"
+import { useState } from 'react'
+import { PipewaveProvider, usePipewave, type PipewaveModuleConfigProps } from '@pipewave/react'
+
+// Keep this outside the component. A new object means a new connection.
+const config: PipewaveModuleConfigProps = {
+  backendEndpoint: 'localhost:8080/pipewave', // host and path, without http://
+  insecure: true, // use http:// and ws://, for local development only
+  getAccessToken: async () => 'alice', // the demo backend uses this as the user id
+}
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+function Messages() {
+  const [text, setText] = useState('hello')
+  const [lines, setLines] = useState<string[]>([])
+  const addLine = (line: string) => setLines((current) => [...current, line])
+
+  const { status, send } = usePipewave(
+    {
+      ECHO_REPLY: async (data) => addLine(`Reply: ${decoder.decode(data)}`),
+      NOTIFICATION: async (data) => addLine(`Push: ${decoder.decode(data)}`),
+    },
+    {
+      ECHO: async (error) => addLine(`Error: ${error}`),
+    },
+  )
+
+  const sendEcho = async () => {
+    try {
+      await send({ id: crypto.randomUUID(), msgType: 'ECHO', data: encoder.encode(text) })
+    } catch {
+      addLine('Not connected yet')
+    }
+  }
+
+  return (
+    <main>
+      <p>Status: {status}</p>
+      <input value={text} onChange={(event) => setText(event.target.value)} />
+      <button onClick={sendEcho}>Send</button>
+      <ul>
+        {lines.map((line, index) => (
+          <li key={index}>{line}</li>
+        ))}
+      </ul>
+    </main>
+  )
+}
+
+export default function App() {
+  return (
+    <PipewaveProvider config={config}>
+      <Messages />
+    </PipewaveProvider>
+  )
+}
+```
+
+</Tab>
+<Tab value="Vanilla">
+
+<Tabs items={['npm', 'pnpm']}>
+<Tab value="npm">
+
+```bash
+npm create vite@latest web -- --template vanilla-ts --no-interactive
+cd web
+npm install
+npm install @pipewave/vanilla@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="pnpm">
+
+```bash
+pnpm create vite@latest web --template vanilla-ts --no-interactive
+cd web
+pnpm install
+pnpm add @pipewave/vanilla@%SDK_VERSION%
+```
+
+</Tab>
+</Tabs>
+
+Replace everything in `web/src/main.ts`:
+
+```ts title="web/src/main.ts"
+import { createPipewave } from '@pipewave/vanilla'
+
+document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
+  <p>Status: <span id="status">NOT_READY</span></p>
+  <input id="text" value="hello" />
+  <button id="send">Send</button>
+  <ul id="lines"></ul>
+`
+
+const statusText = document.querySelector<HTMLSpanElement>('#status')!
+const input = document.querySelector<HTMLInputElement>('#text')!
+const button = document.querySelector<HTMLButtonElement>('#send')!
+const list = document.querySelector<HTMLUListElement>('#lines')!
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+function addLine(line: string) {
+  const item = document.createElement('li')
+  item.textContent = line
+  list.append(item)
+}
+
+const pw = createPipewave({
+  backendEndpoint: 'localhost:8080/pipewave', // host and path, without http://
+  insecure: true, // use http:// and ws://, for local development only
+  getAccessToken: async () => 'alice', // the demo backend uses this as the user id
+})
+
+pw.onStatusChange(async (status) => {
+  statusText.textContent = status
+})
+pw.onMessage('ECHO_REPLY', async (data) => addLine(`Reply: ${decoder.decode(data)}`))
+pw.onMessage('NOTIFICATION', async (data) => addLine(`Push: ${decoder.decode(data)}`))
+pw.onError('ECHO', async (error) => addLine(`Error: ${error}`))
+
+button.addEventListener('click', async () => {
+  try {
+    await pw.send({ id: crypto.randomUUID(), msgType: 'ECHO', data: encoder.encode(input.value) })
+  } catch {
+    addLine('Not connected yet')
+  }
+})
+
+pw.connect()
+```
+
+</Tab>
+</Tabs>
+
+Start the dev server with `npm run dev` or `pnpm dev`, then open
+[http://localhost:5173](http://localhost:5173).
+
+</Step>
+<Step>
+
+### Send a message
+
+The page shows `Status: READY`. Click **Send**, and this line appears:
+
+```text
+Reply: hello
+```
+
+The server terminal shows the message it handled, among Pipewave's own logs:
+
+```text
+alice sent ECHO: hello
+```
+
+</Step>
+<Step>
+
+### Push from the server
+
+In a third terminal, call the route you added to your Go program:
+
+```bash
+curl -X POST http://localhost:8080/notify/alice -d "Your order has shipped"
+```
+
+The page shows it at once, without asking for it:
+
+```text
+Push: Your order has shipped
+```
+
+Open the page in a second tab and run `curl` again. Both tabs get the message, because
+you addressed the user and not a connection.
+
+</Step>
+</Steps>
+
+## If it does not work
+
+| What you see | Cause |
+|---|---|
+| Status never becomes `READY`, and the browser console shows a CORS error | Vite is not on port 5173. Stop whatever uses that port, or add the new origin to `ExactlyOrigins`. |
+| Requests go to `https://localhost:8080` | `insecure: true` is missing. |
+| `go run .` stops with `address already in use` | Another program uses port 8080. Stop it, or change `Addr` in `main.go`, `backendEndpoint` in the web page and the `curl` command. |
+| `go run .` panics about a connection to Valkey or PostgreSQL | The containers are not ready. Run `docker compose up -d --wait`. |
+| Status is `SUSPEND` | The client gave up because the server was not running. Start it and reload the page. |
+
+More symptoms are in [Troubleshooting](/docs/troubleshooting/).
+
+## Before production
+
+- Replace `inspectToken` with real verification. See
+  [Authentication](/docs/guides/authentication/).
+- Protect routes such as `/notify/{user}`. Here anyone can call it.
+- Put TLS in front, in a reverse proxy or load balancer. Do not call
+  `ListenAndServeTLS`: Pipewave needs the raw TCP connection for WebSocket.
+- Use the same `AnonymousInstance.Secret` on every replica, and keep it out of the code.
+
+## Clean up
+
+Stop both programs with <kbd>Ctrl</kbd>+<kbd>C</kbd>, then remove the containers and their
+data from `pipewave-quickstart`:
+
+```bash
+docker compose down -v
+```
+
+## What to read next
+
+<Cards>
+<Card title="Core concepts" href="/docs/getting-started/concepts/">Users, sessions, and what happens when a client drops</Card>
+<Card title="Handle messages" href="/docs/embedded/handle-message/">Route message types to your business logic</Card>
+<Card title="Module API" href="/docs/embedded/module-api/send-to-user/">Every way to send, check presence and disconnect</Card>
+<Card title="Configuration" href="/docs/embedded/configuration/">All keys, defaults and validation rules</Card>
+</Cards>

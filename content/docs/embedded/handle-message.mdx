@@ -1,157 +1,214 @@
 ---
-title: "HandleMessage: the message handling callback"
-description: HandleMessage is the interface you implement to process incoming Pipewave binary frames, switching on message type to run your application's business logic.
+title: "HandleMessage: receive client messages"
+description: HandleMessage is the required callback for messages sent by clients. Signature, replies and errors, a complete chat handler, and the rules for slow work, ordering and duplicates.
 ---
 
-`HandleMessage` processes incoming Pipewave binary frames from clients: Pipewave decodes
-the frame and calls your implementation with the message type and payload, and you
-return a response type, response payload, and error to send back.
+`HandleMessage` runs for every message a client sends. You get the sender, a message type and
+the raw payload. What you return goes back to the session that sent it. To reach anyone else,
+call a send method such as [SendToUser](/docs/embedded/module-api/send-to-user/).
 
-> Package: [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg) · See also: [examples](https://github.com/pipewave-dev/example)
+## Signature
 
-## Interface
-
-`HandleMessage` is an interface that requires implementing the `HandleMessage` method:
+The callback is an interface with one method:
 
 ```go
-type HandleMessage interface {
-    HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (outputType string, res []byte, err error)
+type HandlerMessageT interface {
+    HandleMessage(ctx context.Context, auth types.WebsocketAuth, inputType string, data []byte) (outputType string, res []byte, err error)
 }
 ```
-
-### Parameters
 
 | Parameter | Type | Description |
-|-----------|------|-------------|
-| `ctx` | `context.Context` | Request context |
-| `auth` | `pwTypes.WebsocketAuth` | Authenticated user info |
-| `inputType` | `string` | The message type identifier sent by the client |
-| `data` | `[]byte` | The binary payload (typically MessagePack-encoded) |
+|---|---|---|
+| `ctx` | `context.Context` | For WebSocket messages it is not cancelled when the client disconnects and has no deadline. For long polling it is the context of the HTTP request |
+| `auth` | `types.WebsocketAuth` | The sender: `UserID`, `InstanceID` and `Metadata`. `auth.IsAnonymous()` is true when `UserID` is empty |
+| `inputType` | `string` | The message type chosen by the client |
+| `data` | `[]byte` | The payload, unchanged. Pipewave does not interpret it, so use JSON, MessagePack or anything else |
 
-### Return Values
+| Return value | Type | Description |
+|---|---|---|
+| `outputType` | `string` | Message type of the reply, at most 255 bytes. `""` means no reply |
+| `res` | `[]byte` | Payload of the reply. May be nil |
+| `err` | `error` | Sends an error reply instead, with the message type of the request. **The client receives the error text as it is**, so do not return internal errors |
 
-| Value | Type | Description |
-|-------|------|-------------|
-| `outputType` | `string` | The response message type sent back to the client. Return `""` for no response |
-| `res` | `[]byte` | The response binary payload |
-| `err` | `error` | Return an error to send an error frame to the client |
+The reply carries the ID of the request, which lets the SDK match the two. The connection stays
+open after an error.
 
-## Creating a Handler
+## Example: echo
 
-Create a struct that holds a reference to the Pipewave instance, which gives you access to the Services API:
+```go title="echo.go"
+package app
 
-```go
 import (
-    "github.com/pipewave-dev/go-pkg/core/delivery"
+    "context"
+
     pwTypes "github.com/pipewave-dev/go-pkg/export/types"
-    "github.com/vmihailenco/msgpack/v5"
 )
 
-type handleMsg struct {
-    i delivery.ModuleDelivery
-}
-```
+type Echo struct{}
 
-Register it via `SetFns`:
-
-```go
-pw := pipewave.New(pipewave.PipewaveConfig{...})
-
-pw.SetFns(&pwTypes.Fns{
-    HandleMessage: &handleMsg{i: pw},
-    // ...other functions
-})
-```
-
-## Example: Echo Server
-
-```go
-func (h *handleMsg) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (string, []byte, error) {
+func (Echo) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (string, []byte, error) {
     return "ECHO_RESPONSE", data, nil
 }
 ```
 
-That's it! The client sends any typed binary payload, and the server returns it as `ECHO_RESPONSE`. This is a good starting point to verify your setup works before adding business logic.
+## Example: chat
 
-> Pipewave's transport runtime is binary-first. Unsupported raw text frames are not treated as a built-in echo/demo path by the server.
+This handler delivers a message to another user and confirms it to the sender. It holds the
+`ModuleDelivery` value to be able to send.
 
-## Example: Chat Application
+```go title="chat.go"
+package app
 
-```go
-const (
-    MsgTypeChatSendMsg     = "CHAT_SEND_MSG"
-    MsgTypeChatTyping      = "CHAT_TYPING"
-    MsgTypeChatIncomingMsg = "CHAT_INCOMING_MSG"
-    MsgTypeChatUserTyping  = "CHAT_USER_TYPING"
-    MsgTypeChatAck         = "CHAT_ACK"
-    MsgTypeChatFail        = "CHAT_FAIL"
+import (
+    "context"
+    "errors"
+    "log/slog"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+    "github.com/vmihailenco/msgpack/v5"
 )
 
-type ChatSendMsg struct {
+const (
+    msgSend     = "CHAT_SEND_MSG"
+    msgIncoming = "CHAT_INCOMING_MSG"
+    msgAccepted = "CHAT_ACK"
+)
+
+type sendRequest struct {
     ToUserID string `msgpack:"to_user_id"`
     Content  string `msgpack:"content"`
 }
 
-type ChatIncomingMsg struct {
+type incomingMessage struct {
     FromUserID string `msgpack:"from_user_id"`
     Content    string `msgpack:"content"`
-    Timestamp  int64  `msgpack:"timestamp"`
+    SentAt     int64  `msgpack:"sent_at"`
 }
 
-func (h *handleMsg) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (string, []byte, error) {
+type Chat struct {
+    PW pipewave.ModuleDelivery
+}
+
+func (c *Chat) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (string, []byte, error) {
     switch inputType {
-    case MsgTypeChatSendMsg:
-        var msg ChatSendMsg
-        if err := msgpack.Unmarshal(data, &msg); err != nil {
-            return "", nil, nil
+    case msgSend:
+        var req sendRequest
+        if err := msgpack.Unmarshal(data, &req); err != nil || req.ToUserID == "" {
+            return "", nil, errors.New("invalid message")
         }
 
-        isOnline, err := h.i.Services().CheckOnline(ctx, msg.ToUserID)
-        if err != nil || !isOnline {
-            return MsgTypeChatFail, mustMarshal(ChatSendMsgFail{Reason: "User is not online"}), nil
-        }
-
-        err = h.i.Services().SendToUser(ctx, msg.ToUserID, MsgTypeChatIncomingMsg,
-            mustMarshal(ChatIncomingMsg{
-                FromUserID: auth.UserID,
-                Content:    msg.Content,
-                Timestamp:  time.Now().Unix(),
-            }))
+        payload, err := msgpack.Marshal(incomingMessage{
+            FromUserID: auth.UserID,
+            Content:    req.Content,
+            SentAt:     time.Now().UnixMilli(),
+        })
         if err != nil {
-            return MsgTypeChatFail, mustMarshal(ChatSendMsgFail{Reason: "Failed to send message"}), nil
+            return "", nil, errors.New("could not send the message")
         }
 
-        return MsgTypeChatAck, mustMarshal(ChatSendMsgAck{Ok: true}), nil
-
-    case MsgTypeChatTyping:
-        var typing ChatTyping
-        if err := msgpack.Unmarshal(data, &typing); err != nil {
-            return "", nil, nil
+        if aErr := c.PW.Services().SendToUser(ctx, req.ToUserID, msgIncoming, payload); aErr != nil {
+            slog.ErrorContext(ctx, "send chat message", "error", aErr, "code", aErr.ErrorCode().String())
+            return "", nil, errors.New("could not send the message")
         }
-        h.i.Services().SendToUser(ctx, typing.ToUserID, MsgTypeChatUserTyping,
-            mustMarshal(ChatUserTyping{FromUserID: auth.UserID}))
-        return "", nil, nil
+        return msgAccepted, nil, nil
 
     default:
-        return "", nil, nil
+        return "", nil, errors.New("unknown message type")
     }
-}
-
-func mustMarshal(v any) []byte {
-    b, err := msgpack.Marshal(v)
-    if err != nil {
-        panic(err)
-    }
-    return b
 }
 ```
 
-## Key Points
+Create the handler after `New`, because it needs the instance:
 
-- the handler receives `delivery.ModuleDelivery`, which gives access to `Services()` for cross-user messaging
-- use `h.i.Services().SendToUser()` to forward messages to other connected users
-- use `h.i.Services().CheckOnline()` to verify if a user is currently connected
-- return `"", nil, nil` when no response should be sent back to the sender
-- return a non-nil `error` to send an error frame back to the client; the connection is not closed on handler error
+```go
+pw := pipewave.New(config)
+pw.SetFns(&pwTypes.Fns{
+    InspectToken:  inspectToken,
+    HandleMessage: &Chat{PW: pw},
+})
+```
 
-> **Live example:** [`go-embedded-example/03-simple-chat`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/03-simple-chat) implements a complete chat handler over msgpack.
+`SendToUser` succeeds even when the recipient is offline, so `CHAT_ACK` here means "accepted by
+the server". Save messages in your own database if people must find them later. Do not skip the
+send when [CheckOnline](/docs/embedded/module-api/check-online/) returns false: the call also
+handles recipients who are reconnecting, and push notifications.
+
+## What reaches your handler
+
+| Client message | `HandleMessage` | What the client gets |
+|---|---|---|
+| Normal message | Called | Your reply, if any |
+| Over the [rate limit](/docs/embedded/configuration/#rate_limiter) | Not called | Error reply `Rate limit exceeded.` |
+| Same message ID again from the same session within 2 minutes | Not called | Nothing |
+| Heartbeat or acknowledgement | Not called | Handled by Pipewave |
+| Undecodable frame | Not called | Message of type `error` |
+| WebSocket frame larger than 1 MiB | Not called | The connection is closed |
+
+A long-polling body above 1 MiB is cut off at that size. Send large files over your own HTTP
+endpoint and pass a link instead.
+
+## Order and concurrency
+
+- Messages on **one WebSocket** are handled one at a time, in the order sent. The next message
+  is read only after your handler returns.
+- Different connections run in parallel, up to
+  [`WORKER_POOL.WORKERS`](/docs/embedded/configuration/#worker_pool), at least 8 by default. A
+  handler that waits on a slow service occupies one of these workers.
+- Long-polling messages arrive as separate HTTP requests and can overlap.
+
+Move slow work out of the handler. Detach the context, because a long-polling request ends as
+soon as you return:
+
+```go title="report.go"
+package app
+
+import (
+    "context"
+    "log/slog"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    pwTypes "github.com/pipewave-dev/go-pkg/export/types"
+)
+
+type Reports struct {
+    PW    pipewave.ModuleDelivery
+    Build func(ctx context.Context, userID string) ([]byte, error)
+}
+
+func (r *Reports) HandleMessage(ctx context.Context, auth pwTypes.WebsocketAuth, inputType string, data []byte) (string, []byte, error) {
+    jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+    go func() {
+        defer cancel()
+        report, err := r.Build(jobCtx, auth.UserID)
+        if err != nil {
+            slog.ErrorContext(jobCtx, "build report", "error", err)
+            return
+        }
+        // Reaches the user even if they reconnected in the meantime.
+        if aErr := r.PW.Services().SendToUser(jobCtx, auth.UserID, "REPORT_READY", report); aErr != nil {
+            slog.ErrorContext(jobCtx, "send report", "error", aErr)
+        }
+    }()
+    return "REPORT_STARTED", nil, nil
+}
+```
+
+## Notes
+
+- **Do not wait for an acknowledgement from the sender inside the handler.** Their connection is
+  not read until you return, so
+  [SendToSessionWithAck](/docs/embedded/module-api/send-to-session-with-ack/) to the same
+  WebSocket session always times out. Do it from a goroutine.
+- **Do not panic.** Pipewave logs a panic in the handler, but the affected WebSocket is not read
+  any more and closes after the next failed ping.
+- Your handler is called from many goroutines, so protect shared state.
+
+## Related
+
+- [SendToUser](/docs/embedded/module-api/send-to-user/) and the
+  [overview of all send methods](/docs/embedded/setup/#which-sends-wait-for-a-reconnecting-client)
+- [Message types](/docs/reference/message-types/)
+- [Echo](/docs/examples/echo/) and [chat](/docs/examples/chat/) examples

@@ -1,16 +1,69 @@
 ---
 title: "SendToAll"
-description: SendToAll sends a message to every connected client, both authenticated and anonymous, and is Pipewave's primary API for global broadcasts such as maintenance banners.
+description: SendToAll delivers a message to every connected client on every instance, signed in or anonymous. Best effort, with nothing stored for clients that are away at that moment.
 ---
 
-`SendToAll` delivers a message to every currently connected client on the deployment,
-regardless of authentication state. Use it for announcements that every visitor should
-see, such as a maintenance banner or a global status update.
+`SendToAll` sends a message to every client that is connected right now, signed in or anonymous,
+on all instances. Use it for announcements such as a maintenance banner.
 
-```go
-aErr := h.i.Services().SendToAll(ctx, "maintenance_banner", payload)
+## Signature
+
+```go title="Signature"
+SendToAll(ctx context.Context, msgType string, payload []byte) aerror.AError
 ```
 
-Use this when the message should reach all authenticated and anonymous clients.
+## Parameters
 
-`SendToAll` is Pipewave's primary global-send API.
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds publishing |
+| `msgType` | `string` | Message type the client listens for, 1 to 255 bytes |
+| `payload` | `[]byte` | Content of the message. **Must not be nil**: a nil payload panics |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | The broadcast was published. Delivery follows in the background |
+| `ErrUnexpectedPubsub` | It could not be published to Valkey. Nobody received it |
+
+## Behaviour
+
+- Published once through Valkey. Every instance, this one included, delivers it to its own
+  connections. No database query is needed.
+- Clients that are reconnecting or offline do not get the message, and it is not replayed.
+- There is no push option.
+
+If the information still matters to people who connect later, also expose it through your API and
+let clients load it when they connect.
+
+## Example
+
+```go title="maintenance.go"
+package app
+
+import (
+    "context"
+    "encoding/json"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+func AnnounceMaintenance(ctx context.Context, pw pipewave.ModuleDelivery, startsAt time.Time) error {
+    payload, err := json.Marshal(map[string]string{"starts_at": startsAt.UTC().Format(time.RFC3339)})
+    if err != nil {
+        return err
+    }
+    if aErr := pw.Services().SendToAll(ctx, "MAINTENANCE_BANNER", payload); aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+## Related
+
+- [SendToAuthenticated](/docs/embedded/module-api/send-to-authenticated/): signed-in users only
+- [SendToAnonymous](/docs/embedded/module-api/send-to-anonymous/): anonymous clients only
+- [Compare all send methods](/docs/embedded/setup/#which-sends-wait-for-a-reconnecting-client)

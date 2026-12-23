@@ -1,13 +1,110 @@
 ---
 title: Choosing between embedded and server mode
-description: Embedded mode runs Pipewave inside your Go process for the lowest latency; server mode runs it standalone so applications in any language can integrate over webhooks or the admin API.
+description: Compare Pipewave's two modes by backend language, deployment, authentication, features and failure behaviour, with a decision table and a full capability matrix.
 ---
 
-Choose embedded mode if your application is written in Go and you want no network
-hop between your business logic and the connection layer. Choose server mode if your
-application is written in another language, or if you want to scale the messaging
-layer independently of your application servers.
+Use embedded mode if your backend is written in Go and you are happy to run connections in
+the same process. Use server mode if your backend is written in another language, or if
+connections should be deployed and scaled separately from your application.
 
-Both modes expose the same end-client surface — WebSocket, long-polling fallback, and
-token issuance — so switching modes later does not change how browsers or mobile
-clients connect.
+Both modes run the same connection engine and speak the same protocol, so clients and SDK
+code are the same. In embedded mode your code runs as Go functions. In server mode Pipewave
+calls your backend over HTTP.
+
+## Decide
+
+| Your situation | Choose |
+|---|---|
+| Backend in Node.js, Python, PHP, Java, Ruby or anything but Go | Server |
+| Backend in Go, one service | Embedded |
+| Backend in Go, but you deploy often and do not want each deploy to reconnect every client | Server |
+| Several services need to send messages | Server. Each one calls the REST API |
+| Message handling should not depend on an HTTP call | Embedded |
+| Connections and business logic need different machine sizes or replica counts | Server |
+| You want as few running parts as possible | Embedded |
+| You need your own storage, queue or pub/sub adapter | Embedded |
+
+If two rows disagree and your backend is in Go, start with embedded mode. You can
+[move later](#switching-later) without changing client code.
+
+## How they differ
+
+| | Embedded | Server |
+|---|---|---|
+| Pipewave runs | Inside your Go program | As its own container or binary |
+| You integrate with | Go functions and method calls | Webhooks and a REST API |
+| Cost of one client message | A function call | One HTTP request to your backend |
+| Your backend is down | Connections are down too, since they share a process | Open connections stay open. New ones, and messages that need an answer, fail until it is back |
+| You deploy your backend | Clients reconnect | WebSocket clients stay connected |
+| Ports | Your own HTTP server | 8080 for clients, 8081 for the REST API |
+
+## Capability matrix
+
+### Connections and authentication
+
+| Capability | Embedded | Server |
+|---|---|---|
+| WebSocket, long-polling fallback, replay after a reconnect | Yes | Yes |
+| Check a token with your code | [`InspectToken`](/docs/embedded/inspect-token/) | [`inspect_token` webhook](/docs/server/webhook/) |
+| Built-in JWT check | No, verify it in `InspectToken` | Yes, `AUTH.MODE: jwt` |
+| Anonymous visitors | Yes | Yes, with webhook authentication. Not in JWT mode |
+| Refuse a connection. Not reliable for long polling, so enforce bans in the token check | [`OnNewConnection`](/docs/embedded/lifecycle-hooks/) returns an error | `on_new_connection` answers with anything but 2xx |
+| Know when a client leaves, WebSocket | `OnCloseConnection` or [`OnCloseRegister`](/docs/embedded/module-api/on-close-register/) | `on_close_connection` |
+| Know when a client leaves, long polling | `OnCloseRegister` only | **No.** The event is not sent |
+
+### Messages
+
+| Capability | Embedded | Server |
+|---|---|---|
+| Handle a message and reply | [`HandleMessage`](/docs/embedded/handle-message/) | `handle_message` webhook, mode `sync` |
+| Handle a message without a reply | Return an empty type | The same, or mode `forward` for asynchronous events |
+| Ignore all client messages | Return an empty type | Mode `disabled` |
+| Send to a user, several users or a session | [Module API](/docs/embedded/module-api/send-to-user/) | [REST API](/docs/server/rest-admin-api/) |
+| Broadcast to all, signed-in or anonymous clients | Yes | Yes |
+| Wait for an [acknowledgement](/docs/guides/acknowledgements/) | `SendToUserWithAck`, `SendToSessionWithAck` | `ack_timeout_ms` |
+| [Push notification](/docs/guides/push-notifications/) when a user is offline | `WithPush` option | `push` field |
+| Device registration endpoints for push | You mount them, or call `RegisterDevice` | Already on the client port |
+| Events through NATS JetStream | No. Publish from your own handler | [Yes](/docs/server/pubsub/), for asynchronous events |
+
+### Operations
+
+| Capability | Embedded | Server |
+|---|---|---|
+| Presence, session list, disconnect | Yes | Yes |
+| REST admin API | Optional. Mount `restapi.NewAdminMux` | Built in |
+| Prometheus metrics | Set `METRICS.ENABLED` and call `ServeMetrics()` | Set `METRICS.ENABLED` |
+| Health check | `IsHealthy()` | `GET /healthz` |
+| Remove expired data | Schedule `CleanUp()` | Schedule `POST /api/v1/maintenance/cleanup` |
+| Configuration | Go struct or YAML files | YAML files |
+| PostgreSQL | Yes | Yes |
+| DynamoDB | [Not ready](/docs/architecture/adapters/#dynamodb) | [Not ready](/docs/architecture/adapters/#dynamodb) |
+| [Custom adapters](/docs/architecture/adapters/) | Yes | No |
+| File descriptor and CPU limits | You set them | Adjusted at startup |
+| TLS | At your proxy | At your proxy |
+
+## Switching later
+
+Clients keep their SDK, their message types and their handlers. Two things change for them:
+
+- **The endpoint.** Embedded mode often uses a path, such as `api.example.com/pipewave`. The
+  server has none, such as `realtime.example.com`. A proxy can keep the old address alive.
+- **Open sessions.** Clients reconnect once, like in any deploy.
+
+On your side, the parts map one to one:
+
+| Embedded | Server |
+|---|---|
+| `InspectToken` | `inspect_token` webhook or JWT mode |
+| `HandleMessage` | `handle_message` webhook |
+| `OnNewConnection` | `on_new_connection` webhook |
+| `Services().SendToUser(...)` | `POST /api/v1/messages/user` |
+| Core configuration keys | The same keys, plus a `SERVER` section |
+
+## Next
+
+<Cards>
+<Card title="Embedded mode" href="/docs/modes/embedded-mode/">How Pipewave fits into a Go program</Card>
+<Card title="Server mode" href="/docs/modes/server-mode/">How the standalone server talks to your backend</Card>
+<Card title="Quickstart: embedded mode" href="/docs/getting-started/quickstart-embedded/">From an empty directory to a message in the browser</Card>
+<Card title="Quickstart: server mode" href="/docs/getting-started/quickstart-server/">The same, with a Node.js backend</Card>
+</Cards>

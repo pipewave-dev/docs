@@ -1,142 +1,211 @@
 ---
-title: "InspectToken: the authentication callback"
-description: InspectToken is the required callback that Pipewave calls on every WebSocket upgrade or long-polling session start, bridging Pipewave to your own authentication system.
+title: "InspectToken: authenticate clients"
+description: InspectToken is the required callback that turns the client's Authorization header into a user ID. Signature, when it runs, JWT and opaque token examples, anonymous users and caching.
 ---
 
-`InspectToken` validates the client's token on every WebSocket upgrade or long-polling
-session start and returns the resulting user ID, anonymity flag, optional metadata, and
-an error; returning a non-nil error rejects the connection. It's your bridge between
-Pipewave and your authentication system.
-
-> Package: [github.com/pipewave-dev/go-pkg](https://github.com/pipewave-dev/go-pkg)
+`InspectToken` answers one question for Pipewave: who is this client? It receives the
+`Authorization` header your user sent and returns a user ID, or an error that refuses the
+connection. It is a plain function that you set on `types.Fns`, and it is required.
 
 ## Signature
 
 ```go
-InspectToken: func(ctx context.Context, token string, headers http.Header) (username string, isAnonymous bool, metadata map[string]string, err error)
+InspectToken func(ctx context.Context, token string, headers http.Header) (username string, IsAnonymous bool, metadata map[string]string, err error)
 ```
-
-### Parameters
 
 | Parameter | Type | Description |
-|-----------|------|-------------|
-| `ctx` | `context.Context` | Request context |
-| `token` | `string` | The access token sent by the client (may include "Bearer " prefix) |
-| `headers` | `http.Header` | Full HTTP headers of the upgrade request — read custom headers (device type, app version, etc.) directly here |
+|---|---|---|
+| `ctx` | `context.Context` | Context of the HTTP request. Cancelled when the client goes away |
+| `token` | `string` | The whole `Authorization` header, **including `Bearer `**. The client SDKs always send that prefix. Never an empty string: a request without the header is refused before your function runs |
+| `headers` | `http.Header` | All headers of that HTTP request |
 
-### Return Values
+| Return value | Type | Description |
+|---|---|---|
+| `username` | `string` | The user ID. [SendToUser](/docs/embedded/module-api/send-to-user/) and all presence methods use it. Must not be empty unless `IsAnonymous` is true |
+| `IsAnonymous` | `bool` | `true` accepts the client without a user ID. `username` is then ignored |
+| `metadata` | `map[string]string` | Optional values available as `auth.Metadata` in your other callbacks. `nil` is fine |
+| `err` | `error` | A non-nil error refuses the request with `401`. **The text is sent to the client**, so keep it generic |
 
-| Value | Type | Description |
-|-------|------|-------------|
-| `username` | `string` | Unique user identifier. All connections with the same username are grouped together |
-| `isAnonymous` | `bool` | If `true`, the connection is treated as anonymous (limited rate) |
-| `metadata` | `map[string]string` | Optional key-value pairs attached to this connection. Accessible later via `auth.Metadata` in handlers |
-| `err` | `error` | Return an error to reject the connection |
+## When it runs
 
-## Registration
+| Request | Runs | Notes |
+|---|---|---|
+| `POST /issue-tmp-token` | Once per connection attempt | Both transports start here |
+| `GET /gw` (WebSocket) | No | The connection token from the first request identifies the user |
+| `POST /lp`, `POST /lp-send` (long polling) | On **every** request | At least once per 30 seconds, and once per message the client sends |
+| Device endpoints | On every request | If you [mount them](/docs/embedded/setup/#add-the-device-endpoints) |
 
-Register the function via `SetFns`:
+Two consequences:
 
-```go
-pw.SetFns(&pwTypes.Fns{
-    InspectToken: func(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
-        // Your token validation logic
-        return userID, false, nil, nil
-    },
-    // ...other functions
-})
-```
+- **Keep it fast.** A slow lookup delays every long-polling message. Verify tokens locally, or
+  cache the result of a database or HTTP lookup for a short time.
+- **An open WebSocket is not checked again.** When a token expires or is revoked, the connection
+  stays open. Call [DisconnectUser](/docs/embedded/module-api/disconnect-user/) to end it. The
+  client then has to pass `InspectToken` to come back.
 
-## Example: Simple Token (Demo)
+## Example: JWT
 
-For development or demo purposes, treat the token directly as the username:
+```go title="auth.go"
+package app
 
-```go
-InspectToken: func(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
-    token = strings.TrimSpace(token)
-    token = strings.TrimPrefix(token, "Bearer ")
-    return strings.TrimSpace(token), false, nil, nil
-},
-```
+import (
+    "context"
+    "errors"
+    "net/http"
+    "strings"
 
-## Example: JWT Validation
+    "github.com/golang-jwt/jwt/v5"
+)
 
-```go
-InspectToken: func(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
-    claims, err := jwt.ValidateToken(token)
-    if err != nil {
-        return "", false, nil, fmt.Errorf("invalid token: %w", err)
+var errUnauthorized = errors.New("unauthorized")
+
+// NewInspectToken verifies HS256 tokens and uses the "sub" claim as the user ID.
+func NewInspectToken(secret []byte) func(context.Context, string, http.Header) (string, bool, map[string]string, error) {
+    parser := jwt.NewParser(
+        jwt.WithValidMethods([]string{"HS256"}),
+        jwt.WithExpirationRequired(),
+    )
+
+    return func(ctx context.Context, token string, headers http.Header) (string, bool, map[string]string, error) {
+        raw, ok := strings.CutPrefix(token, "Bearer ")
+        if !ok {
+            return "", false, nil, errUnauthorized
+        }
+
+        var claims jwt.RegisteredClaims
+        _, err := parser.ParseWithClaims(raw, &claims, func(*jwt.Token) (any, error) {
+            return secret, nil
+        })
+        if err != nil || claims.Subject == "" {
+            return "", false, nil, errUnauthorized
+        }
+        return claims.Subject, false, map[string]string{"user_agent": headers.Get("User-Agent")}, nil
     }
-    return claims.UserID, false, nil, nil
-},
-```
-
-## Example: JWT with Connection Metadata
-
-Read custom HTTP headers to attach device and version information to the connection:
-
-```go
-InspectToken: func(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
-    claims, err := jwt.ValidateToken(token)
-    if err != nil {
-        return "", false, nil, fmt.Errorf("invalid token: %w", err)
-    }
-    metadata := map[string]string{
-        "device":      headers.Get("X-Device-Type"),  // e.g. "ios", "android", "web"
-        "app_version": headers.Get("X-App-Version"),  // e.g. "2.1.0"
-    }
-    return claims.UserID, false, metadata, nil
-},
-```
-
-Metadata is accessible in your `HandleMessage` callbacks via `auth.Metadata`:
-
-```go
-func (h *myHandler) HandleMessage(
-    ctx context.Context,
-    auth pwTypes.WebsocketAuth,
-    inputType string,
-    data []byte,
-) (outputType string, res []byte, err error) {
-    device := auth.Metadata["device"]       // "ios"
-    version := auth.Metadata["app_version"] // "2.1.0"
-    // ...
-    return "", nil, nil
 }
 ```
 
-## Example: API Key Lookup
+Register it:
 
 ```go
-InspectToken: func(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
-    user, err := db.FindUserByAPIKey(ctx, token)
-    if err != nil {
-        return "", false, nil, err
-    }
-    return user.ID, false, nil, nil
-},
+pw.SetFns(&pwTypes.Fns{
+    InspectToken:  NewInspectToken([]byte(os.Getenv("JWT_SECRET"))),
+    HandleMessage: handler,
+})
 ```
 
-## Anonymous Connections
+## Example: opaque tokens with a cache
 
-If you want to allow anonymous connections (e.g., for public dashboards):
+When a token has to be looked up, remember the answer briefly. This version keeps accepted
+tokens for 30 seconds, which is also how long a revoked token can still pass:
 
-```go
-InspectToken: func(ctx context.Context, token string, headers http.Header) (userID string, isAnonymous bool, metadata map[string]string, err error) {
-    if token == "" || token == "anonymous" {
-        anonymousID := fmt.Sprintf("anon_%s", uuid.New().String())
-        return anonymousID, true, nil, nil
+```go title="session_auth.go"
+package app
+
+import (
+    "context"
+    "errors"
+    "net/http"
+    "strings"
+    "sync"
+    "time"
+)
+
+// SessionStore looks a session up in your database.
+type SessionStore interface {
+    UserIDByToken(ctx context.Context, token string) (string, error)
+}
+
+type cachedUser struct {
+    userID  string
+    expires time.Time
+}
+
+type SessionAuth struct {
+    Store SessionStore
+
+    mu    sync.Mutex
+    cache map[string]cachedUser
+}
+
+func (a *SessionAuth) InspectToken(ctx context.Context, token string, headers http.Header) (string, bool, map[string]string, error) {
+    raw := strings.TrimPrefix(token, "Bearer ")
+    now := time.Now()
+
+    a.mu.Lock()
+    hit, ok := a.cache[raw]
+    a.mu.Unlock()
+    if ok && now.Before(hit.expires) {
+        return hit.userID, false, nil, nil
     }
-    // Normal auth flow...
-    userID, isAnon, err := validateToken(token)
-    return userID, isAnon, nil, err
-},
+
+    userID, err := a.Store.UserIDByToken(ctx, raw)
+    if err != nil || userID == "" {
+        return "", false, nil, errors.New("unauthorized")
+    }
+
+    a.mu.Lock()
+    defer a.mu.Unlock()
+    if a.cache == nil || len(a.cache) > 10_000 {
+        a.cache = make(map[string]cachedUser) // simple bound on memory
+    }
+    a.cache[raw] = cachedUser{userID: userID, expires: now.Add(30 * time.Second)}
+    return userID, false, nil, nil
+}
 ```
 
-## Important Notes
+Pass the method itself: `InspectToken: auth.InspectToken`.
 
-- The `username` returned is used as the **User ID** throughout Pipewave. `SendToUser` targets this value
-- A single user can have multiple active connections (multiple tabs, devices). All connections with the same username receive broadcasts
-- Returning an error will reject the connection with an appropriate HTTP status code
-- `metadata` is stored per-connection in `WebsocketAuth.Metadata` — return `nil` if not needed
-- `headers` contains the full HTTP headers of the original upgrade request, so you can read any custom headers without adding middleware
+## Example: anonymous users
+
+Return `true` as the second value to accept a visitor who is not signed in. The browser still
+has to send an `Authorization` header, so agree on a marker value:
+
+```go title="anonymous.go"
+package app
+
+import (
+    "context"
+    "net/http"
+    "strings"
+)
+
+type inspectFn = func(context.Context, string, http.Header) (string, bool, map[string]string, error)
+
+// AllowAnonymous accepts the token "anonymous" and sends all others to next.
+func AllowAnonymous(next inspectFn) inspectFn {
+    return func(ctx context.Context, token string, headers http.Header) (string, bool, map[string]string, error) {
+        if strings.TrimPrefix(token, "Bearer ") == "anonymous" {
+            return "", true, nil, nil
+        }
+        return next(ctx, token, headers)
+    }
+}
+```
+
+The client returns `'anonymous'` from `getAccessToken`. Pipewave then:
+
+- issues a signed instance ID, valid for 6 hours, which identifies the session. The SDK stores
+  and resends it. It arrives as `auth.InstanceID`, while `auth.UserID` stays empty;
+- applies the lower [`ANONYMOUS_RATE`](/docs/embedded/configuration/#rate_limiter) limit;
+- never stores messages for the session while it is disconnected.
+
+Reach these sessions with
+[SendToAnonymous](/docs/embedded/module-api/send-to-anonymous/) or
+[SendToAll](/docs/embedded/module-api/send-to-all/).
+
+## Notes
+
+- One user can have many sessions. All connections that return the same user ID belong
+  together, and each has its own `InstanceID`.
+- For a WebSocket, `metadata` is fixed when the connection is made. For long polling,
+  `HandleMessage` sees the metadata returned for the request that carried the message.
+- Pipewave allows only the headers `Content-Type`, `Authorization` and `X-Pipewave-ID` in
+  cross-origin requests, so do not rely on custom headers from browsers.
+- The device endpoints answer every authentication failure with the same generic text. The
+  other endpoints return the text of your error.
+
+## Related
+
+- [Authentication guide](/docs/guides/authentication/): token refresh and the client side
+- [HandleMessage](/docs/embedded/handle-message/): the other required callback
+- [Lifecycle hooks](/docs/embedded/lifecycle-hooks/): act on new and closed connections

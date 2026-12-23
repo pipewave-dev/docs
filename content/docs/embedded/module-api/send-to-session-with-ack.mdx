@@ -1,23 +1,87 @@
 ---
 title: "SendToSessionWithAck"
-description: SendToSessionWithAck sends a message to a specific session and blocks until the client acknowledges it or a timeout elapses, useful for confirming delivery of critical updates.
+description: SendToSessionWithAck sends a message to one session and waits until the client confirms it or a timeout passes. How to read the result, and what it does while a client reconnects.
 ---
 
-`SendToSessionWithAck` sends to one specific session and waits for the client to
-acknowledge receipt within a timeout you supply, returning whether the acknowledgment
-arrived in time. Use it when you need delivery confirmation rather than a fire-and-forget send.
+`SendToSessionWithAck` sends a message to one tab or device and blocks until the client confirms
+it, or until your timeout passes. Use it when your code continues differently depending on
+whether the client got the message.
 
-```go
-acked, aErr := h.i.Services().SendToSessionWithAck(ctx, "user-123", "instance-abc", "payment_update", payload, 5*time.Second)
-if !acked {
-    // Client did not acknowledge within 5 seconds
+The client SDKs confirm on their own, as soon as the frame arrives. The confirmation says that
+the message reached the client, not that a person saw it or that your handler succeeded.
+
+## Signature
+
+```go title="Signature"
+SendToSessionWithAck(ctx context.Context, userID string, instanceID string, msgType string, payload []byte, timeout time.Duration) (acked bool, aErr aerror.AError)
+```
+
+## Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the lookup and publishing. **Cancelling it does not end the wait**, only `timeout` does |
+| `userID` | `string` | Owner of the session. Must not be empty |
+| `instanceID` | `string` | The session. Must not be empty |
+| `msgType` | `string` | Message type the client listens for, 1 to 255 bytes |
+| `payload` | `[]byte` | Content of the message. **Must not be nil** |
+| `timeout` | `time.Duration` | Longest time to wait for the confirmation |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `true, nil` | The client confirmed the message |
+| `false, nil` | No confirmation. The client may still have received the message, for example when the confirmation was too slow |
+| `false, ErrUnexpectedDatabase` | The session could not be read, or the message could not be stored for a moving session |
+
+An empty `userID` or `instanceID` panics. A nil `payload` panics when the session is not
+connected to this instance.
+
+## Behaviour
+
+| Session state | Result | Message |
+|---|---|---|
+| Connected, any instance | `true` once the client confirms | Delivered |
+| Reconnecting (`temp_disconnected`) | `false` after the full `timeout` | Dropped |
+| Moving off a stopping instance (`transferring`) | `false` at once | Stored and replayed later, without asking for a confirmation |
+| Unknown or expired | `false` at once | Dropped |
+
+- The confirmation finds its way back when the session is on another instance.
+- When this instance runs [Shutdown](/docs/embedded/module-api/shutdown/), waiting calls end
+  early and can return `true` although nothing was confirmed. Do not base irreversible steps on
+  a result you get during shutdown.
+
+## Example
+
+```go title="incoming_call.go"
+package app
+
+import (
+    "context"
+    "time"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// RingDevice reports whether the call reached the device.
+func RingDevice(ctx context.Context, pw pipewave.ModuleDelivery, userID, instanceID string, call []byte) (bool, error) {
+    acked, aErr := pw.Services().SendToSessionWithAck(ctx, userID, instanceID, "INCOMING_CALL", call, 5*time.Second)
+    if aErr != nil {
+        return false, aErr
+    }
+    return acked, nil
 }
 ```
 
-The server attaches a server-generated ACK id to the outgoing message, and the client must reply with an ACK control frame carrying that id. `@pipewave/react` and `@pipewave/core` handle this handshake automatically; if you are writing a client SDK by hand, consult the [wire protocol reference](/docs/reference/wire-protocol/) for the exact frame shape (control frame `0xCB`, carried through the `id` / `responseToId` / `ackId` fields) rather than assuming the message-type/field layout from an older client.
+## Notes
 
-## Behavior
+Inside [HandleMessage](/docs/embedded/handle-message/), do not wait for the WebSocket session that
+sent the message. Its next frame, the confirmation included, is read only after your handler
+returns, so the call always times out. Start a goroutine instead.
 
-- ACK resolution works across containers. The waiting caller does not have to be on the same container as the client session.
-- If the target authenticated session is in `temp_disconnected`, the message may be buffered and delivered after reconnect.
-- If the session is in `transferring` during graceful shutdown, the message may be preserved for later delivery but still return `acked = false` before the reconnect finishes.
+## Related
+
+- [Acknowledgements guide](/docs/guides/acknowledgements/): both directions, and retries
+- [SendToUserWithAck](/docs/embedded/module-api/send-to-user-with-ack/): any session of the user
+- [Wire protocol](/docs/reference/wire-protocol/): the acknowledgement frame, for your own client

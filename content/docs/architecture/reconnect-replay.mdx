@@ -1,71 +1,131 @@
 ---
 title: Reconnect and message replay
-description: Authenticated sessions that disconnect briefly enter a temporary-disconnect window during which outgoing messages are buffered and delivered on reconnect instead of being dropped.
+description: How long Pipewave buffers messages for a signed-in session that lost its connection, in what order they are replayed, and what happens during a deploy or after a crash.
 ---
 
-A dropped WebSocket connection does not necessarily mean a lost session. Pipewave gives
-authenticated sessions a reconnect window during which the session is marked
-temporarily disconnected rather than closed, and any messages sent to it are buffered.
+When a signed-in client loses its connection, Pipewave keeps its session and stores the
+messages sent to it with `SendToUser` or `SendToSession`. If the same session comes back in
+time, it receives them in order, before anything new. With the default settings, messages
+are stored for 30 to 60 seconds after the drop. This covers short network changes and
+deploys. It is not an offline inbox.
 
-This page explains how the reconnect window is configured, what happens to buffered
-messages when the window expires, and how this differs for anonymous connections.
+## The normal case
 
-## The message hub
+<Mermaid chart={`
+sequenceDiagram
+    participant C as Client
+    participant A as Container A
+    participant DB as PostgreSQL
+    participant B as Container B
+    C--xA: connection lost
+    A->>DB: status temp_disconnected, start timer
+    Note over C,A: your code calls SendToUser
+    A->>DB: store message 1
+    A->>DB: store message 2
+    C->>B: connect with the same user and instance ID
+    B->>A: session is back, cancel the timer
+    B->>DB: status connected, holder B
+    B->>DB: load and delete stored messages
+    B->>C: message 1, message 2
+    B->>C: live messages
+`} />
 
-Buffering is implemented by `MessageHubSvc` (`core/service/websocket/msg-hub/`), which combines an in-memory per-container registry with durable storage in `PendingMessageRepo`.
+1. Container A notices the drop, marks the session `temp_disconnected` and starts a timer.
+2. `SendToUser` and `SendToSession` still route to container A, which stores the messages.
+3. The client reconnects, to any container.
+4. The new container takes over the session, tells the old one to cancel its timer, and
+   sends the stored messages. Other sends wait until this is finished.
 
-- **`Register(userID, instanceID, onExpired)`** starts a timer for a temp-disconnected session on the container that held it. If a prior registration exists for the same `userID`/`instanceID`, it is cancelled and replaced.
-- **`Deregister`** cancels the timer and removes the entry — called when the session reconnects and resumes on this container.
-- **`Save(ctx, userID, instanceID, wrappedMsg)`** persists one pre-wrapped message via `PendingMessageRepo.Create`, keyed by `userID:instanceID` with the send time as sort key.
-- **`Consume(ctx, userID, instanceID)`** runs `GetAll` (messages ordered by send time, ascending) followed by `DeleteUpTo(maxSendAt)`, and returns the messages. Deleting only up to the timestamp read in `GetAll` — rather than deleting everything — means a message saved by another container between the read and the delete (for example, a concurrent `SendToSession` racing this reconnect) survives instead of being silently dropped. The implementation comment states this explicitly: it "prefers duplicate delivery over message loss."
+## What the client must do
 
-## What triggers buffering
+- **Use the same instance ID.** The SDK keeps it while the page is open. A page reload gets
+  a new one unless you provide
+  [`getInstanceID`](/docs/architecture/connection-lifecycle/#session-identity), and a new
+  instance ID is a new session with nothing to replay.
+- **Come back in time.** By default the SDK gives up after a few seconds without a network
+  and waits for `resetRetryCount()`. Without a
+  [reconnect banner](/docs/sdk/errors-and-reconnection/#recommended-reconnect-ui) or similar
+  code, most of the window below goes unused.
 
-A message is routed into the message hub instead of being sent directly whenever the mediator layer looks up a session and finds it is not reachable as a live local or remote connection:
+Anonymous sessions are never stored. They are removed as soon as the connection drops, and
+nothing is replayed.
 
-- **Session in `transferring`** (`HolderID` cleared during graceful shutdown): `SendToSession` wraps the outgoing message into a `WebsocketResponse` and calls `msgHubSvc.Save`, so it is waiting in `PendingMessageRepo` for whichever container the client reconnects to.
-- **Session in `temp_disconnected` on this container**: the same buffering path applies while the container that held the session still has it registered in the in-memory hub.
+## How long the window lasts
 
-## The reconnect-window timer
+Two limits apply, and the shorter one decides whether a message is stored.
 
-The in-memory registry's TTL is **not** the `ACTIVE_CONNECTION.PENDING_MSG_TTL` config value directly. It is computed in `msgHubSvc`'s constructor as:
+| Limit | Default | After it |
+|---|---|---|
+| Last heartbeat + `HEARTBEAT_CUTOFF` | 60 s after the last heartbeat | New messages are **no longer stored**. The user counts as offline, and `SendToUser` uses the [push fallback](/docs/guides/push-notifications/) if you asked for it |
+| Drop noticed + `HEARTBEAT_CUTOFF` + 1 minute | 120 s after the server noticed the drop | The session and its stored messages are **deleted** |
 
-```go
-ttl: cfg.HeartbeatCutoff + time.Minute, // ensure pending messages live at least until the next expected heartbeat
-```
+The SDK sends a heartbeat every 30 seconds, so the last one is up to 30 seconds old when the
+connection drops. That leaves 30 to 60 seconds of storing.
 
-So the in-memory timer that decides when a temp-disconnected registration expires is `ACTIVE_CONNECTION.HEARTBEAT_CUTOFF + 1 minute`. Separately, `ACTIVE_CONNECTION.PENDING_MSG_TTL` controls how long a persisted pending-message row is allowed to live in Postgres or DynamoDB (each repository sets the row's expiry to `time.Now().Add(PendingMsgTTL)`). Config validation requires `PendingMsgTTL >= HeartbeatCutoff`, and if left at zero, `PendingMsgTTL` defaults to `HeartbeatCutoff * 2`.
+<Mermaid chart={`
+flowchart LR
+    A["Connection drops"] --> B["Messages are stored<br/>until 60 s after<br/>the last heartbeat"]
+    B --> C["New messages are dropped<br/>or pushed. Stored ones<br/>can still be replayed"]
+    C --> D["Session and stored<br/>messages deleted<br/>120 s after the drop"]
+`} />
 
-If the in-memory timer fires before the client reconnects, `onExpired` runs and the registry entry is removed — the session's temp-disconnect window on that container is over. Buffered messages in the repository are cleaned up separately, either by the reconnect's `Consume` call or by the periodic `CleanUpExpiredPendingMessages` / `CleanUpExpiredConnections` housekeeping.
+A larger `HEARTBEAT_CUTOFF` lengthens both limits. It also makes `CheckOnline` slower to
+notice that a user left and delays the push fallback by the same amount.
 
-## Reconnecting to a different container
+`PENDING_MSG_TTL` does not extend the window. It only sets when
+[`CleanUp`](/docs/embedded/module-api/clean-up/) may delete stored messages that no
+container is responsible for any more, for example after a crash. Pipewave does not run
+`CleanUp` by itself, so schedule it.
 
-Because `HolderID` can be cleared (graceful shutdown) or point at a container that is no longer reachable, a client's reconnect may land on a different container than the one that registered the temp-disconnect timer. `WsService.ResumeSession(ctx, targetContainerID, userID, instanceID)` exists specifically for this: the container that accepts the reconnect notifies the container that was holding the timer (via the pubsub broadcast layer if it's a different container, or directly if it is the same one) so that container can deregister its timer instead of letting it expire and treating the session as gone.
+## What is stored
 
-## Ordering: the drain phase
+| Call | Stored while the client reconnects |
+|---|---|
+| `SendToUser`, `SendToSession` | Yes |
+| `SendToUsers`, `SendToAuthenticated`, `SendToAll`, `SendToAnonymous` | No |
+| `SendToUserWithAck`, `SendToSessionWithAck` | No. They return `false` |
+| Replies from `HandleMessage` | No |
 
-On reconnect, a session does not immediately accept new concurrent sends. The `DrainableConn` interface (`core/service/websocket/2.connection_type.go`) defines the pattern used to enforce ordering:
+To reach several users and keep replay, call `SendToUser` for each of them instead of
+`SendToUsers`. The full table is in
+[Delivery guarantees](/docs/architecture/delivery-guarantees/).
 
-```go
-dc.BeginDrain()            // acquire exclusive lock — all Send() calls block
-defer dc.EndDrain()        // release lock — blocked Send() calls proceed after pending
-for _, msg := range pending {
-    dc.SendDirect(msg)     // write directly, bypasses drainMu to avoid deadlock
-}
-```
+## Order
 
-`BeginDrain` blocks concurrent `Send()` calls, the buffered messages retrieved from `Consume` are written with `SendDirect` (which bypasses the same lock to avoid deadlocking against itself), and only after `EndDrain` releases the lock do new sends reach the client. This ordering reduces — though the source does not claim it eliminates — the chance that a freshly sent message overtakes a buffered one that was sent earlier.
+Stored messages are replayed in the order in which they were stored. While the replay runs,
+other sends to the new connection wait, so a new message does not overtake a stored one.
+There is one exception on WebSocket: if the client sends a request immediately after
+connecting, the reply can arrive before or between the replayed messages.
 
-## Shutdown and in-flight timers
+## Deploys and clean shutdowns
 
-`MessageHubSvc.Shutdown()` waits a fixed one-second grace period (`shutdownReconnectGracePeriod`), then cancels every outstanding in-memory timer and clears the registry, logging a warning that lists the sessions whose timers were cancelled before expiry. Cancelling the timer does not delete already-persisted pending messages — those remain in `PendingMessageRepo` until a reconnect consumes them or a separate cleanup pass expires them.
+`Shutdown()` does the following:
 
-## Anonymous connections
+1. Stops waiting for [acknowledgements](/docs/guides/acknowledgements/).
+2. Closes anonymous connections.
+3. Marks each signed-in session `transferring` and clears its holder, so that any container
+   may take it.
+4. Closes the signed-in connections.
 
-The buffering and `ResumeSession` machinery described above applies to **authenticated** sessions. Anonymous connections are closed immediately on shutdown (`closeAllAnonymousConnections`) with no transferring state and no message-hub registration — there is no reconnect window for them in the source.
+Clients reconnect to another container. Until they do, `SendToSession` stores messages for
+them, but **`SendToUser` skips `transferring` sessions**, so a message sent to a user in
+those moments is lost for that tab. The SDK waits one second before it reconnects.
 
-## What this means in practice
+For a rolling deploy, start the new container first, stop routing new connections to the old
+one, and then call `Shutdown()`. In server mode the binary does this on `SIGTERM`.
 
-- Buffering is bounded and per-session, not a durable queue: it exists to smooth over brief network drops and rolling-deploy handoffs.
-- A client that reconnects within the window gets its buffered messages delivered, in order, before any new sends — see [Connection lifecycle](/docs/architecture/connection-lifecycle/) for how a session enters `temp_disconnected` or `transferring` in the first place.
-- A client that does not reconnect within `HeartbeatCutoff + 1 minute` loses its in-memory registration; whether its already-buffered messages are still fetchable depends on `PENDING_MSG_TTL` and whether cleanup has run.
+## Crashes
+
+A container that is killed cannot hand over its sessions.
+
+- Their rows still name the dead container as holder. Until the client reconnects, messages
+  are forwarded to a container that no longer listens, and are lost.
+- Messages stored before the crash are replayed when the client reconnects.
+- Rows of clients that never return stay in the database until `CleanUp` runs.
+
+## Related
+
+- [Delivery guarantees](/docs/architecture/delivery-guarantees/): known gaps around
+  reconnects
+- [Connection lifecycle](/docs/architecture/connection-lifecycle/): session states
+- [Configuration](/docs/embedded/configuration/): the `ACTIVE_CONNECTION` settings

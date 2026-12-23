@@ -1,0 +1,319 @@
+---
+title: Acknowledgements
+description: Confirm that a client received your message, or that your backend handled a request, and choose between SendToSessionWithAck and sendWaitAck.
+---
+
+Pipewave has two kinds of acknowledgement. They have similar names, run in opposite
+directions and share no code:
+
+| | Delivery ACK | Request and reply |
+|---|---|---|
+| Question it answers | Did the client receive my message? | Did my backend handle my request? |
+| Direction | Backend to client | Client to backend |
+| You call | `SendToSessionWithAck` or `SendToUserWithAck` in Go, or `ack_timeout_ms` in the REST API | `sendWaitAck` in the client SDK |
+| Who answers | The client SDK, automatically | Your `HandleMessage`, by returning a reply |
+| A positive result means | The SDK received the message. Your handler may still fail | Your handler ran and returned the reply |
+
+A normal `SendToUser` or `send()` confirms neither. It succeeds even when nobody is
+connected.
+
+## Confirm that a client received a message
+
+<Mermaid chart={`
+sequenceDiagram
+    participant Y as Your backend
+    participant P as Pipewave
+    participant S as Client SDK
+    participant H as Your message handler
+    Y->>P: SendToSessionWithAck(..., 3s)
+    P->>S: Message with an ACK ID
+    S-->>P: ACK, sent automatically
+    P-->>Y: acked = true
+    S->>H: Your handler runs after the ACK
+`} />
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+```go title="deliver.go"
+package main
+
+import (
+	"context"
+	"time"
+
+	pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// deliverToSession reports whether the client confirmed the message within 3 seconds.
+func deliverToSession(ctx context.Context, pw pipewave.ModuleDelivery, userID, instanceID string, payload []byte) (bool, error) {
+	acked, aErr := pw.Services().SendToSessionWithAck(ctx, userID, instanceID, "PAYMENT_DONE", payload, 3*time.Second)
+	if aErr != nil {
+		return false, aErr
+	}
+	return acked, nil
+}
+```
+
+</Tab>
+<Tab value="Server">
+
+```bash
+curl http://localhost:8081/api/v1/messages/session \
+  -H "Authorization: Bearer $PIPEWAVE_API_KEY" \
+  -d '{
+    "user_id": "alice",
+    "instance_id": "tab-1",
+    "msg_type": "PAYMENT_DONE",
+    "payload": "eyJvcmRlciI6MTIzNH0=",
+    "ack_timeout_ms": 3000
+  }'
+```
+
+The answer is `{"acked":true}` or `{"acked":false}`. Without `ack_timeout_ms`, the endpoint
+does not wait and answers `{"sent":true}`.
+
+</Tab>
+</Tabs>
+
+The client needs no code for this. The SDK sends the ACK as soon as the message arrives,
+before it calls your handler.
+
+### Read the result correctly
+
+- **`true` means received, not processed.** The handler may still throw, or the user may
+  close the tab. If you need to know that something was shown or saved, let the client
+  [send its own message](#confirm-that-the-user-saw-it).
+- **`false` means unknown, not undelivered.** The message may have arrived while the ACK was
+  lost or late. If you send it again, include an ID in the payload so the client can ignore
+  the second copy.
+- **`false` can come back at once**, when Pipewave knows that nobody is connected. Otherwise
+  the call waits for the whole timeout.
+- **The message is usually not kept for a client that is reconnecting**, unlike with
+  `SendToUser`. The exception is `SendToSessionWithAck` after the instance that held the
+  session has shut down: the message is kept, and the result is `false`.
+- **The call can return `true` without an ACK while that instance is shutting down.** Do not
+  use it as the only proof for something like a payment.
+
+### One session or the whole user
+
+| | `SendToSessionWithAck` | `SendToUserWithAck` |
+|---|---|---|
+| Sent to | One tab or device | All of the user's sessions |
+| `true` means | That session received it | At least one session received it. You are not told which |
+| Status | Stable | Experimental, and may be removed |
+
+To know about every session, list them with
+[`GetUserSessions`](/docs/embedded/module-api/get-user-sessions/) and call
+`SendToSessionWithAck` for each.
+
+### Do not wait inside HandleMessage
+
+Pipewave reads the next message from a connection only after `HandleMessage` returns. If you
+wait there for an ACK from the client that sent the message, its ACK cannot be read, and the
+call always runs into the timeout with `false`. In server mode, the same happens when your
+backend uses `ack_timeout_ms` before it answers a `handle_message` webhook.
+
+Return first, and do the send in the background:
+
+```go
+go func() {
+	// ctx from HandleMessage may end when it returns, so use a new one.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	acked, err := deliverToSession(ctx, h.pw, auth.UserID, auth.InstanceID, payload)
+	slog.Info("delivery", "acked", acked, "error", err)
+}()
+return "", nil, nil
+```
+
+### When there is no ACK
+
+Choose what a missing ACK means for your feature:
+
+- **The user can see the data later:** do nothing. Load the current state from your API when
+  the client connects.
+- **The user should get it when they come back:** call `SendToUser`, which can
+  [buffer it for a reconnecting client](/docs/architecture/reconnect-replay/).
+- **The user must notice it now:** call `SendToUser` with a
+  [push notification](/docs/guides/push-notifications/). A push cannot be combined with an
+  ACK in one call.
+
+The client can receive both copies, so give each event its own ID.
+
+## Confirm that your backend handled a request
+
+`sendWaitAck` sends a message and waits for the reply:
+
+<Mermaid chart={`
+sequenceDiagram
+    participant A as Your component
+    participant S as Client SDK
+    participant P as Pipewave
+    participant H as HandleMessage
+    A->>S: sendWaitAck(SAVE_NOTE)
+    S->>P: SAVE_NOTE with your message ID
+    P->>H: HandleMessage(SAVE_NOTE)
+    H-->>P: Return SAVE_NOTE and data
+    P-->>S: SAVE_NOTE, in reply to your message ID
+    S-->>A: ackOk = true, data
+`} />
+
+The backend must return **the same message type** that it received. Pipewave adds the
+message ID to the reply for you.
+
+<Tabs items={['Embedded', 'Server']}>
+<Tab value="Embedded">
+
+```go
+func (h *handler) HandleMessage(ctx context.Context, auth types.WebsocketAuth, msgType string, data []byte) (string, []byte, error) {
+	switch msgType {
+	case "SAVE_NOTE":
+		id, err := h.notes.Save(ctx, auth.UserID, data)
+		if err != nil {
+			return "", nil, errors.New("could not save the note")
+		}
+		return "SAVE_NOTE", []byte(id), nil
+	}
+	return "", nil, nil
+}
+```
+
+</Tab>
+<Tab value="Server">
+
+Answer the `handle_message` webhook with the same type. `data` is Base64:
+
+```json
+{ "output_type": "SAVE_NOTE", "data": "bm90ZV80Mg==" }
+```
+
+This needs `CALLBACKS.HANDLE_MESSAGE.MODE: sync`, which is the default. The other modes send
+no reply.
+
+</Tab>
+</Tabs>
+
+In the client:
+
+<Tabs items={['React', 'Vue', 'Vanilla']}>
+<Tab value="React">
+
+```tsx title="SaveButton.tsx"
+import { useState } from 'react'
+import { usePipewaveSendWaitAck } from '@pipewave/react'
+
+export function SaveButton({ text }: { text: string }) {
+  const { sendWaitAck } = usePipewaveSendWaitAck(5000)
+  const [status, setStatus] = useState('')
+
+  async function save() {
+    setStatus('Saving…')
+    const { ackOk } = await sendWaitAck({
+      id: crypto.randomUUID(),
+      msgType: 'SAVE_NOTE',
+      data: new TextEncoder().encode(text),
+    })
+    setStatus(ackOk ? 'Saved' : 'Not confirmed. Try again.')
+  }
+
+  return (
+    <>
+      <button onClick={save}>Save</button>
+      <span role="status">{status}</span>
+    </>
+  )
+}
+```
+
+</Tab>
+<Tab value="Vue">
+
+```vue title="SaveButton.vue"
+<script setup lang="ts">
+import { ref } from 'vue'
+import { usePipewaveSendWaitAck } from '@pipewave/vue'
+
+const props = defineProps<{ text: string }>()
+const { sendWaitAck } = usePipewaveSendWaitAck(5000)
+const status = ref('')
+
+async function save() {
+  status.value = 'Saving…'
+  const { ackOk } = await sendWaitAck({
+    id: crypto.randomUUID(),
+    msgType: 'SAVE_NOTE',
+    data: new TextEncoder().encode(props.text),
+  })
+  status.value = ackOk ? 'Saved' : 'Not confirmed. Try again.'
+}
+</script>
+
+<template>
+  <button @click="save">Save</button>
+  <span role="status">{{ status }}</span>
+</template>
+```
+
+</Tab>
+<Tab value="Vanilla">
+
+```ts title="save-note.ts"
+import type { PipewaveClient } from '@pipewave/vanilla'
+
+export async function saveNote(pw: PipewaveClient, text: string): Promise<string | null> {
+  const { ackOk, data } = await pw.sendWaitAck(
+    {
+      id: crypto.randomUUID(),
+      msgType: 'SAVE_NOTE',
+      data: new TextEncoder().encode(text),
+    },
+    5000,
+  )
+  return ackOk && data ? new TextDecoder().decode(data) : null
+}
+```
+
+</Tab>
+</Tabs>
+
+### Why ackOk is false
+
+`sendWaitAck` never throws. Every problem gives `{ ackOk: false, data: null }`:
+
+| Cause | How fast | What to do |
+|---|---|---|
+| The client is not connected | At once | Try again after it reconnects |
+| `HandleMessage` returned an error, or a rate limit applied | After the full timeout | Listen for the error text with `usePipewaveError` or `onError` for the same type |
+| `HandleMessage` returned another type, or an empty one | After the full timeout | Return the type you received |
+| The `id` was already used in the last 2 minutes | After the full timeout | Create a new `id` for each attempt |
+| The backend is slower than the timeout | After the full timeout | Raise the timeout |
+
+To accept a reply of a different type, or to see errors immediately, use the
+[`request` helper](/docs/sdk/core/#wait-for-a-reply-of-any-type).
+
+### Retry safely
+
+After `ackOk: false` your backend may have done the work already. A retry needs a new `id`,
+so Pipewave cannot detect the repeat. Put a key of your own in the payload, keep it the same
+for all attempts, and have the backend skip keys it has already handled.
+
+## Confirm that the user saw it
+
+Neither kind tells you that a person saw a message. For read receipts, send an ordinary
+message from the client when the item is on screen:
+
+1. Put an ID in each message your backend sends.
+2. When the item is displayed, call
+   `send({ id: crypto.randomUUID(), msgType: 'READ', data })` with that ID in `data`.
+3. Handle `READ` in `HandleMessage`, store it, and tell the original sender with
+   `SendToUser`.
+
+## Related
+
+- [`SendToSessionWithAck`](/docs/embedded/module-api/send-to-session-with-ack/) and
+  [`SendToUserWithAck`](/docs/embedded/module-api/send-to-user-with-ack/)
+- [REST admin API](/docs/server/rest-admin-api/)
+- [Delivery guarantees](/docs/architecture/delivery-guarantees/): what each send can lose or
+  repeat
+- [Wire protocol](/docs/reference/wire-protocol/): how the ACK looks on the wire

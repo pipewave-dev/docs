@@ -1,0 +1,339 @@
+---
+title: Troubleshooting
+description: Find the cause of Pipewave problems by symptom. Covers connections, lost messages, acknowledgements, presence, push, startup errors, webhooks and known limits.
+---
+
+Find your symptom below. Each section gives the causes, how to check them, and the fix. If you
+do not know where to start, test the first request a client makes. It needs no SDK and shows
+most setup mistakes:
+
+```bash
+curl -i -X POST http://localhost:8080/issue-tmp-token \
+  -H "Origin: http://localhost:5173" \
+  -H "Authorization: Bearer $USER_TOKEN" \
+  -H "X-Pipewave-ID: test-1"
+```
+
+Use the host and path from your `backendEndpoint`, your web app's origin, and the token of an
+**end user**, not an admin API key.
+
+| Answer | Meaning |
+|---|---|
+| `200` with a `connToken`, and an `Access-Control-Allow-Origin` header | Address, token and CORS are correct. Look at [the WebSocket](#the-client-always-uses-long-polling) next |
+| `200` without `Access-Control-Allow-Origin` | The browser blocks the answer. Add the origin to [`CORS`](/docs/embedded/configuration/#cors) |
+| `400 Missing X-Pipewave-ID header` | A proxy removes the header |
+| `401` | See [the backend answers 401](#the-backend-answers-401) |
+| `404` | Wrong path. In embedded mode, check the prefix and `http.StripPrefix` |
+| `429` | Too many token requests from one IP address. Behind a proxy, set [`IP_HEADER`](/docs/embedded/configuration/#extract_header), or all users share one limit |
+| `502`, or no connection | Pipewave is not running or not reachable |
+
+## pnpm rejects a new SDK version
+
+`pnpm install` stops with `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` and names `@pipewave/*`
+packages.
+
+**Cause.** Recent pnpm versions reject a lockfile entry that was published less than a day ago.
+This happens in the examples right after a Pipewave release.
+
+**Fix.** Wait until the release is a day old, or exempt the packages in `pnpm-workspace.yaml`:
+
+```yaml title="pnpm-workspace.yaml"
+minimumReleaseAgeExclude:
+  - "@pipewave/*"
+```
+
+## Connection problems
+
+### The client never connects
+
+The status stays `NOT_READY` or becomes `SUSPEND`. Open the Network tab of the browser and look
+for `issue-tmp-token`.
+
+| What you see | Cause | Fix |
+|---|---|---|
+| A request to `https://https//…` or `https://http//…` | `backendEndpoint` contains a scheme | Use the host and path only, such as `localhost:8080` |
+| An SSL error on `localhost` | The SDK uses `https` and `wss` by default | Set `insecure: true` for local development |
+| A CORS error | The origin is not allowed, or `additionalHeaders` contains a header that [CORS does not allow](/docs/sdk/core/#additional-headers) | Add the origin. Serve Pipewave from the same origin if you need extra headers |
+| `401`, `404`, `429` | See the table above | |
+| No request at all | `getAccessToken` failed, or `connect()` was not called | Log inside `getAccessToken` |
+
+### The client stays disconnected after an outage
+
+**Cause.** The SDK stops when its retries are used up, and also as soon as one token request
+fails. A short backend restart is enough. The status is then `SUSPEND`, and nothing happens
+until you act.
+
+**Fix.** Offer a retry button that calls `resetRetryCount()`. `reconnect()` does not recover
+from `SUSPEND`. The
+[recommended reconnect UI](/docs/sdk/errors-and-reconnection/#recommended-reconnect-ui) does this
+for you.
+
+### The backend answers 401
+
+| Body | Cause |
+|---|---|
+| `Missing Authorization header` | The header did not arrive. Check the proxy |
+| Text from your `InspectToken`, or `authentication failed` in server mode | Your token check returned an error, or your webhook could not be reached |
+| Starts with `authn: verify jwt` | JWT mode rejected the token. The text says why |
+
+- Your check receives the whole header, `Bearer eyJ…`. Remove the `Bearer ` prefix first.
+- If `getAccessToken` returns an empty string, the header is just `Bearer`.
+- In JWT mode the token needs an `exp` claim, and anonymous visitors cannot connect.
+- `Record not found.` on `/gw` means that the connection token was used before or is older than
+  10 seconds. If it happens all the time, the instances do not share the same Valkey and
+  `INFO.ENV`.
+
+### The connection opens and closes at once
+
+| Pattern | Cause | Fix |
+|---|---|---|
+| Two clients replace each other about once per second | They have the same user **and** the same instance ID, for example from `localStorage` | Give each tab its [own instance ID](/docs/sdk/core/#instance-id) |
+| One user cannot stay connected, others can | `OnNewConnection` returned an error | Embedded mode does not log this error, so log it in your hook. Server mode logs `callback failed` |
+| New clients fail, connected ones work. The log shows `ErrServerAtCapacity` | [`MAX_CONNECTIONS`](/docs/embedded/configuration/#active_connection) is reached | Raise it, or add instances |
+| Every WebSocket fails. The log shows `could not get file descriptor` | Your Go program serves TLS itself with `ListenAndServeTLS` | Terminate TLS in a proxy and serve plain HTTP behind it |
+| Closes with code `1002`, `wire protocol version mismatch` | The SDK and the backend are from different releases | [Install matching versions](/docs/reference/compatibility/) |
+| Closes with code `1002`, `frame size … exceeds maximum` | The client sent more than 1 MiB | Upload large data over HTTP and send a link |
+
+The first four look the same to a browser: code `1006`, without a reason. The SDK connects again
+after about one second, so the status flickers.
+
+### The client always uses long polling
+
+**Causes.**
+
+- A proxy does not pass on the WebSocket upgrade. In NGINX this needs `proxy_http_version 1.1`
+  and the `Upgrade` and `Connection` headers.
+- This tab used long polling before. The SDK keeps that choice in `sessionStorage`, also after
+  you repaired the proxy.
+- `FORCE_LONG_POLLING` is still set in `localStorage` from a test.
+
+**Check.** In the Network tab, `/gw` must answer `101`. In the console, run
+`sessionStorage.getItem('PIPEWAVE_TRANSPORT')`. The value `lp` means that the choice is stored.
+
+**Fix.** Repair the proxy, using the
+[reverse proxy example](/docs/server/deployment/#reverse-proxy). Then clear both keys and reload.
+
+### lp-send failed: 404
+
+The backend does not know the polling session that a long-polling client sends to.
+
+| When | Cause | Fix |
+|---|---|---|
+| Once, right after connecting | `READY` is reported before the first poll reached the backend | Send again after a moment |
+| Now and then, with several instances | Requests of one client reach different instances | Set up [sticky sessions](/docs/guides/sticky-sessions/) |
+
+## Messages
+
+### A message does not arrive
+
+Check in this order:
+
+1. **Is the client connected?** Use [presence](#presence), and `getStatus()` on the client.
+2. **Is the user ID right?** Sending to an unknown user is not an error. The call succeeds and
+   nothing arrives. Compare the ID with the one your token check returns. An ID such as
+   `Bearer alice` means that the prefix was not removed.
+3. **Is there a handler for this message type?** Types are compared exactly, including case. A
+   message without a handler is ignored.
+4. **Can the handler read the payload?** The payload is bytes. JSON from the backend must be
+   parsed as JSON on the client. See [codecs](/docs/sdk/core/#codecs).
+5. **Was the client reconnecting?** `SendToUsers` and all broadcasts skip clients that are
+   reconnecting. `SendToUser` and `SendToSession` buffer for them.
+6. **Did the user reload the page?** A reload creates a new instance ID, so buffered messages of
+   the old session are not delivered. [Keep the ID](/docs/sdk/core/#instance-id) if you need them.
+7. **Is it a long-polling client and do you run several instances?** See
+   [below](#a-long-polling-client-shows-as-offline).
+
+Even with everything set up correctly, a message can be lost when a network fails.
+[Delivery guarantees](/docs/architecture/delivery-guarantees/) lists the cases and shows how to
+catch up from your database.
+
+### HandleMessage is not called
+
+| Cause | Check | Fix |
+|---|---|---|
+| Rate limit: 30 messages per second for each user, with a burst of 60 | The client receives the error `Rate limit exceeded.` | Send less often, or raise [`RATE_LIMITER`](/docs/embedded/configuration/#rate_limiter) |
+| The same message `id` was used in the last 2 minutes | No error and no reply | Use a new `id` for each message |
+| Server mode: the webhook fails | The client receives `upstream error` | See [callbacks fail](#callbacks-fail) |
+| `send()` was rejected | Catch the error of the promise | Wait for `READY`. The SDK does not queue messages |
+
+### sendWaitAck returns ackOk: false
+
+`sendWaitAck` waits for a reply that has the **same message type** as the request. It runs into
+its timeout when:
+
+- `HandleMessage` returns another type, or no reply;
+- `HandleMessage` returns an error. The error text goes to `onError`, not to `sendWaitAck`;
+- the `id` was already used.
+
+See [acknowledgements](/docs/guides/acknowledgements/#why-ackok-is-false).
+
+### SendToSessionWithAck always returns false
+
+**Cause.** You call it inside `HandleMessage`, for the client that sent the message. The ACK
+cannot be read until `HandleMessage` returns, so the call always waits for the full timeout.
+
+**Fix.** [Send from a goroutine](/docs/guides/acknowledgements/#do-not-wait-inside-handlemessage)
+and return first.
+
+When the call returns `false` immediately, no connection was found for that session or user.
+
+## Presence
+
+### A user is online after leaving
+
+**Cause.** This is intended. The session stays for up to 60 seconds so that the client can
+reconnect.
+
+**Fix.** For a faster answer, lower
+[`HEARTBEAT_CUTOFF`](/docs/embedded/configuration/#active_connection) and the client's
+`heartbeatInterval` together. This also shortens the time in which messages are buffered.
+
+### A long-polling client shows as offline
+
+This is a known limit.
+
+**Cause.** Only heartbeats keep a session online, and the SDK sends them only over WebSocket.
+About 60 seconds after a client connects with long polling, its session counts as offline
+although it still works.
+
+**Effects.**
+
+- `CheckOnline` returns `false`, and the session is missing in `GetUserSessions`.
+- Sends to this user or session **from another instance are lost**, also with sticky sessions.
+  Sends from the instance that holds the client, and broadcasts, still arrive.
+- `SendToUser` with a push sends the push too.
+
+**Check.** `client.getTransport()` returns `lp`.
+
+**Fix.** Use one of these:
+
+- Set `enableLongPollingFallback: false` if your users can all use WebSocket.
+- Run one instance if you need the fallback, and do not rely on presence for these users.
+- Send important messages as a broadcast that carries no private data, and let clients load the
+  content from your API.
+
+### A connected WebSocket user shows as offline
+
+**Cause.** The client was gone for 60 to 120 seconds and then came back. A cleanup timer from the
+first connection can still run, and it removes the record of the new one. The connection stays
+open, but presence is wrong and sends from other instances do not arrive. This is a
+[known gap](/docs/architecture/delivery-guarantees/#known-gaps).
+
+**Fix.** Start a new session with a new instance ID, which a page reload does by default. Calling
+`reconnect()` keeps the ID and helps only for about 2 minutes. If all users show as offline, see
+[DynamoDB](#dynamodb).
+
+## Push notifications do not arrive
+
+Work through the list from the top:
+
+1. **Wait at least 70 seconds** after closing the last tab. For about 60 seconds the user still
+   counts as online, and no push is sent.
+2. **Is push enabled?** The send succeeds even when it is not. The log then shows
+   `push requested but push is disabled, ignoring`.
+3. **Is a device registered?** `POST /api/v1/devices` must answer `{"registered":true}`.
+   - `401` with `missing or invalid API key` is about the user's token here. It was rejected, or
+     the user is anonymous.
+   - `404` in embedded mode means that you did not
+     [mount the device endpoints](/docs/embedded/setup/#add-the-device-endpoints).
+   - `429` means too many registrations from one IP address.
+4. **Is the user ID the same** for the device and for the send?
+5. **Is the service worker active?** Look in the browser's developer tools under Application,
+   Service Workers. It needs HTTPS, or `localhost`.
+6. **Are notifications allowed?** `Notification.permission` must be `granted`. Check the
+   operating system's settings too.
+7. **Do the Firebase values match?** The VAPID key, the web configuration and the service account
+   must come from the same Firebase project.
+8. **iPhone or iPad?** The user must add the site to the Home Screen first.
+
+Sends to several users, to one session and to everyone never send a push. The
+[push guide](/docs/guides/push-notifications/) has the complete setup.
+
+## Startup errors
+
+| Message or symptom | Cause | Fix |
+|---|---|---|
+| `info env must not be empty` | `INFO.ENV` is missing | Set any name, such as `production` |
+| `anonymous instance secret must be set` | `ANONYMOUS_INSTANCE.SECRET` is missing. It is needed even without anonymous users | Set a random value, the same on every instance |
+| `cors config: either exactly origins or regex origins must be provided` | CORS is enabled without an origin | Add one, or disable CORS |
+| `SERVER.API_KEYS must not be empty` | Server mode without an admin key | Add a key |
+| `migration has not been run yet` | See [AUTO_MIGRATION](#auto_migration-false) | |
+| `duplicate key` on an empty database | Several instances created the schema at the same moment | Start it again |
+| A configuration file is not found, although it exists | `ConfigFromYAML` got an absolute path. The leading `/` is dropped | Use a path relative to the working directory |
+| A setting has no effect | The key is misspelled, or set as an environment variable | Unknown keys are ignored, and [environment variables are not read](/docs/embedded/configuration/#environment-variables) |
+| Nil pointer panic with `OTEL.EXPORTER_TYPE: file` | This exporter does not work in %GO_VERSION% | Use `otlp-grpc`, `otlp-http` or `stdout` |
+| `project ID is required to access Firebase Cloud Messaging client` | The service account file was not found or not readable | Check the path inside the container |
+
+**The process stops with `SIGTERM` while running.** Pipewave lost its Valkey subscription, or
+failed to restore it, for the third time since the process started. The count never resets, so
+three short outages weeks apart are enough. It stops itself, because it would no longer receive
+messages from other instances. Check Valkey, and let your supervisor restart the process.
+
+## Server mode
+
+### Callbacks fail
+
+Clients get `authentication failed` while connecting, or `upstream error` as the answer to a
+message. The real reason is only in the server log.
+
+- **Address.** `localhost` inside a container is the container itself. Use the service name, or
+  `host.docker.internal` for a program on your machine.
+- **Status.** Your endpoint must answer with a 2xx status within the timeout.
+- **Circuit breaker.** After 5 failures in a row, all synchronous events fail for 10 seconds
+  without a request to your backend. Failing messages can therefore block logins too. See
+  [retries and the circuit breaker](/docs/server/webhook/#retries-and-the-circuit-breaker).
+
+### The webhook signature is wrong
+
+- **Only for some requests:** each replica created its own key. Give all replicas
+  [the same key file](/docs/server/deployment/#create-the-signing-key).
+- **Since the last update:** the key was stored inside the old container. Mount it as a file.
+- **For all requests:** verify the raw bytes of the body, before a framework parses the JSON. See
+  [verify the signature](/docs/server/webhook/#verify-the-signature).
+
+### on_close_connection is missing
+
+It is not sent for long-polling clients. Use
+[the presence endpoint](/docs/server/rest-admin-api/#check-presence) for the current state.
+
+## Known limits
+
+These are limits of %GO_VERSION%, not mistakes in your setup.
+
+### DynamoDB
+
+The DynamoDB adapter is not ready for use:
+
+- users always count as offline, and their session list is empty;
+- messages are not stored for a client that reconnects;
+- a send with `push` always sends the push, also to connected users;
+- anonymous clients cannot connect.
+
+**Fix.** Use PostgreSQL.
+
+### AUTO_MIGRATION: false
+
+With `false`, Pipewave stops at startup when the database is empty or has an older schema.
+Upgrading from `v0.1.x` is such a case, because the schema version changed from 1 to 2.
+`RunMigration()` cannot help, because `pipewave.New` panics before you can call it.
+
+**Fix.** Start one instance with `AUTO_MIGRATION: true`, then switch back. You can also
+[apply the SQL files yourself](/docs/embedded/configuration/#schema-migrations).
+
+### Other limits
+
+| Limit | What to do |
+|---|---|
+| Long-polling clients count as offline after 60 seconds | See [above](#a-long-polling-client-shows-as-offline) |
+| `BREAKER_OPEN_SHUTDOWN` does not trigger while clients keep connecting | Use [the `ping` event](/docs/server/webhook/#the-ping-event) to notice a backend outage |
+| Calls that wait for an ACK return `true` when their instance shuts down | Stop sending before you call `Shutdown()` |
+| Valkey connections support no TLS, user names or cluster mode | Keep Valkey in a private network |
+
+## Still stuck?
+
+- Open the [debug panel](/docs/guides/debug-panel/) to see each frame a client sends and receives.
+- Read the server log. It contains the details that clients do not get to see.
+- Look up the text in the [error code reference](/docs/reference/error-codes/).
+
+When you [open an issue](https://github.com/pipewave-dev/go-pkg/issues), include both versions, the
+transport, the browser, and the server log around the problem. Remove tokens first.

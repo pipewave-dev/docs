@@ -1,0 +1,32 @@
+{
+  "title": "HTTP API",
+  "pages": [
+    "index",
+    "---Messages---",
+    "send-to-user",
+    "send-to-session",
+    "send-to-users",
+    "broadcast",
+    "---Sessions---",
+    "list-user-sessions",
+    "disconnect-user",
+    "disconnect-session",
+    "---Presence---",
+    "check-presence",
+    "check-presence-batch",
+    "---Operations---",
+    "get-health",
+    "get-connection-stats",
+    "get-worker-pool-stats",
+    "run-cleanup",
+    "get-webhook-public-key",
+    "---Devices---",
+    "register-device",
+    "unregister-device",
+    "---Transport---",
+    "issue-tmp-token",
+    "open-websocket",
+    "long-poll",
+    "long-poll-send"
+  ]
+}

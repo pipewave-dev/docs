@@ -1,4 +1,4 @@
 {
   "title": "Getting Started",
-  "pages": ["quickstart-embedded", "quickstart-server", "concepts"]
+  "pages": ["installation", "quickstart-embedded", "quickstart-server", "concepts"]
 }

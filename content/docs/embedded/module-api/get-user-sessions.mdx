@@ -1,57 +1,103 @@
 ---
 title: "GetUserSessions"
-description: GetUserSessions returns the details of every active session for a specific user, including which container holds it, its transport, and its connection status.
+description: GetUserSessions lists a user's sessions on all instances with their transport, state, owning instance and connection time. Use it for device lists, support tools and debugging.
 ---
 
-`GetUserSessions` returns the full list of a user's active sessions, with per-session
-details such as the owning container, connection type, and current status. Use it for
-admin tooling or to understand exactly how a user is currently connected across
-devices.
+`GetUserSessions` lists every session of a user, on all instances: which tab or device, over which
+transport, in which state, and which instance holds it. Use it for an "active devices" page,
+support tools, or to find an `instanceID` to send to.
 
-```go
-sessions, aErr := h.i.Services().GetUserSessions(ctx, "user-123")
-// sessions = []delivery.SessionInfo{
-//   {UserID: "user-123", InstanceID: "tab-1", HolderID: "api-1",
-//    ConnectionType: voWs.WsCoreGobwas, Status: voWs.WsStatusConnected, ConnectedAt: ...},
-//   {UserID: "user-123", InstanceID: "mobile-1", HolderID: "api-2",
-//    ConnectionType: voWs.WsCoreLongPolling, Status: voWs.WsStatusTempDisconnected, ConnectedAt: ...},
-// }
+## Signature
+
+```go title="Signature"
+GetUserSessions(ctx context.Context, userID string) ([]delivery.SessionInfo, aerror.AError)
 ```
 
-## `SessionInfo` fields
+`delivery` is `github.com/pipewave-dev/go-pkg/core/delivery`.
+
+## Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database query |
+| `userID` | `string` | The user to look up |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `[]delivery.SessionInfo, nil` | The sessions, in no particular order. Empty when the user has none |
+| `nil, ErrUnexpectedDatabase` | The query failed |
+
+### `SessionInfo`
 
 | Field | Type | Description |
-|-------|------|-------------|
-| `UserID` | `string` | Authenticated user identifier |
-| `InstanceID` | `string` | Client instance / session identifier |
-| `HolderID` | `string` | Container currently responsible for the session |
-| `ConnectionType` | `voWs.WsCoreType` | Transport type — see values below |
-| `Status` | `voWs.WsStatus` | Lifecycle state — see values below |
-| `ConnectedAt` | `time.Time` | When this session was established |
+|---|---|---|
+| `UserID` | `string` | The user |
+| `InstanceID` | `string` | The client session. Use it with [SendToSession](/docs/embedded/module-api/send-to-session/) |
+| `HolderID` | `string` | `CONTAINER_ID` of the instance that holds the session. Empty while the session moves off a stopping instance |
+| `ConnectionType` | `voWs.WsCoreType` | The transport |
+| `Status` | `voWs.WsStatus` | The state |
+| `ConnectedAt` | `time.Time` | When the session was first opened. A reconnect keeps this time |
 
-> `ConnectionType` and `Status` are **typed integer enums**, not strings. Comparing either against a string variable will not compile. Both implement `String()`, so use that for logging and `%s` formatting.
+`voWs` is `github.com/pipewave-dev/go-pkg/core/domain/value-object/ws`. Both types are integers with
+a `String()` method, so compare them with the constants, not with strings:
 
-### `ConnectionType` values
-
-| Constant | `String()` |
+| `ConnectionType` | `String()` |
 |---|---|
-| `voWs.WsCoreGobwas` | `"gobwas"` |
-| `voWs.WsCoreLongPolling` | `"long_polling"` |
+| `voWs.WsCoreGobwas` | `gobwas` (WebSocket) |
+| `voWs.WsCoreLongPolling` | `long_polling` |
 
-### `Status` values
+| `Status` | `String()` | Meaning |
+|---|---|---|
+| `voWs.WsStatusConnected` | `connected` | Open |
+| `voWs.WsStatusTempDisconnected` | `temp_disconnected` | Lost its connection and may come back |
+| `voWs.WsStatusTransferring` | `transferring` | Its instance is shutting down |
 
-| Constant | `String()` |
-|---|---|
-| `voWs.WsStatusConnected` | `"connected"` |
-| `voWs.WsStatusTempDisconnected` | `"temp_disconnected"` |
-| `voWs.WsStatusTransferring` | `"transferring"` |
+## Behaviour
 
-```go
-for _, s := range sessions {
-    if s.Status == voWs.WsStatusConnected {
-        log.Printf("%s live on %s via %s", s.InstanceID, s.HolderID, s.ConnectionType)
+- The list includes sessions in all three states. Filter by `Status` if you only want open ones.
+- A session disappears `HEARTBEAT_CUTOFF` (60 seconds by default) after its last heartbeat. After a
+  crash of an instance, its sessions can still be listed as `connected` for that long.
+
+## Example
+
+```go title="devices_page.go"
+package app
+
+import (
+    "context"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+    "github.com/pipewave-dev/go-pkg/core/delivery"
+    voWs "github.com/pipewave-dev/go-pkg/core/domain/value-object/ws"
+)
+
+// OpenSessions returns only the sessions that are connected right now.
+func OpenSessions(ctx context.Context, pw pipewave.ModuleDelivery, userID string) ([]delivery.SessionInfo, error) {
+    sessions, aErr := pw.Services().GetUserSessions(ctx, userID)
+    if aErr != nil {
+        return nil, aErr
     }
+    open := make([]delivery.SessionInfo, 0, len(sessions))
+    for _, s := range sessions {
+        if s.Status == voWs.WsStatusConnected {
+            open = append(open, s)
+        }
+    }
+    return open, nil
 }
 ```
 
-This is the recommended API for debugging session ownership, reconnect state, and transport choice.
+## Notes
+
+- `SessionInfo` has no metadata. If you want to show a device name, save what you need from
+  `auth.Metadata` when the connection opens.
+- With the DynamoDB repository the list is always empty. See
+  [known limits](/docs/embedded/configuration/#dynamodb).
+
+## Related
+
+- [DisconnectSession](/docs/embedded/module-api/disconnect-session/): sign out one device
+- [CheckOnline](/docs/embedded/module-api/check-online/)
+- [Connection lifecycle](/docs/architecture/connection-lifecycle/)

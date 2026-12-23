@@ -1,14 +1,75 @@
 ---
 title: "DisconnectSession"
-description: DisconnectSession force-disconnects one specific session of a user, closing the transport on whichever container currently owns it and running the normal close callbacks.
+description: DisconnectSession closes one session of a user on whichever instance holds it. The client reconnects unless you also refuse its token.
 ---
 
-`DisconnectSession` closes a single named session — one tab or device — of a user.
-The request is routed to whichever container currently owns that session, and the
-same close callbacks fire as for a normal disconnect.
+`DisconnectSession` closes one tab or device of a user, on whichever instance it is connected. Use it
+for "sign out this device". The client library reconnects on its own, so revoke the session's token
+first if it must stay out.
 
-```go
-aErr := h.i.Services().DisconnectSession(ctx, "user-123", "instance-abc")
+## Signature
+
+```go title="Signature"
+DisconnectSession(ctx context.Context, userID string, instanceID string) aerror.AError
 ```
 
-This works across multiple containers. The container that currently owns the session closes the transport, and normal close callbacks still run.
+## Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ctx` | `context.Context` | Bounds the database lookup and publishing |
+| `userID` | `string` | Owner of the session. Must not be empty |
+| `instanceID` | `string` | The session, from [GetUserSessions](/docs/embedded/module-api/get-user-sessions/) or `auth.InstanceID`. Must not be empty |
+
+## Returns
+
+| Result | Meaning |
+|---|---|
+| `nil` | The session was closed, the request was passed to its instance, or there is no such session |
+| `ErrUnexpectedDatabase` | The session could not be read |
+
+An empty `userID` or `instanceID` panics. A failure to reach another instance is logged, not
+returned.
+
+## Behaviour
+
+- A session on this instance is closed before the call returns. For another instance the request is
+  published and carried out shortly after.
+- Close callbacks run as for any other disconnect, on the instance that held the session.
+- The session is treated like a dropped connection: it is listed as `temp_disconnected` until its
+  heartbeat expires, and `CheckOnline` stays true for up to a minute.
+- **The client may come back.** It asks [InspectToken](/docs/embedded/inspect-token/) again when it
+  reconnects, so that is the place to refuse it.
+
+## Example
+
+```go title="sign_out_device.go"
+package app
+
+import (
+    "context"
+    "fmt"
+
+    pipewave "github.com/pipewave-dev/go-pkg"
+)
+
+// SignOutDevice revokes the device's token, then closes its connection.
+func SignOutDevice(ctx context.Context, pw pipewave.ModuleDelivery, userID, instanceID string, revokeToken func(context.Context) error) error {
+    if err := revokeToken(ctx); err != nil {
+        return fmt.Errorf("revoke token: %w", err)
+    }
+    if aErr := pw.Services().DisconnectSession(ctx, userID, instanceID); aErr != nil {
+        return aErr
+    }
+    return nil
+}
+```
+
+## Notes
+
+Anonymous sessions have no user ID, so they cannot be disconnected with this method.
+
+## Related
+
+- [DisconnectUser](/docs/embedded/module-api/disconnect-user/): all sessions
+- [OnCloseRegister](/docs/embedded/module-api/on-close-register/)

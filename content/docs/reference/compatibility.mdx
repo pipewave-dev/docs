@@ -1,0 +1,184 @@
+---
+title: Compatibility and upgrades
+description: Which Pipewave server, SDK, Go, React, Vue, PostgreSQL and Valkey versions work together, and in which order to upgrade the database, servers and clients.
+---
+
+Use the Go package or server image %GO_VERSION% together with the npm packages
+%SDK_VERSION%. Both speak wire protocol v1. The server accepts exactly one wire version, so
+older clients cannot connect to a new server, nor new clients to an old one. Upgrade both
+sides at the same time.
+
+## Wire protocol
+
+| Release | Wire format |
+|---|---|
+| `github.com/pipewave-dev/go-pkg` %GO_VERSION% | v1 |
+| `%SERVER_IMAGE%` | v1 |
+| All `@pipewave/*` packages at %SDK_VERSION% | v1 |
+| `go-pkg` `v0.1.x` | Before v1 |
+| `@pipewave/core` and `@pipewave/react` `0.0.1` | Before v1 |
+
+<Callout type="warn" title="Install an exact version">
+During the pre-release, npm's `latest` tag still points to `0.0.1`. A plain
+`npm install @pipewave/react` installs a client that cannot talk to this server.
+</Callout>
+
+All `@pipewave/*` packages in one app must have the same version.
+
+What a mismatch looks like:
+
+| Combination | Symptom |
+|---|---|
+| Old client, new server | The WebSocket opens, then closes with code `1002` and `wire protocol version mismatch` when the client sends a message. Some frames, such as old heartbeats, get an `Invalid input schema` error instead |
+| New client, old server | The browser console shows `wire: unsupported version` for each message, and no handler runs |
+
+No handler receives a mismatched frame: each one is rejected.
+
+## Runtimes and frameworks
+
+| Component | Supported | Notes |
+|---|---|---|
+| Go | 1.25.5 or newer | Embedded mode only. Set by `go.mod` |
+| React | 17 or newer | `@pipewave/react`. Tested with 17.0, 18.3, 19.0 and 19.2 |
+| Vue | 3.x | `@pipewave/vue` |
+| TypeScript | 5.7 or newer | Needs `"moduleResolution": "bundler"`. Optional |
+| Module format | ES modules | There is no CommonJS build |
+| Browsers | Any with `WebSocket`, `fetch` and `crypto.getRandomValues` | The packages are built for ES2022 and are not polyfilled |
+| Your backend, in server mode | Any language | It needs only HTTP |
+
+## Storage
+
+| Component | Tested with | Notes |
+|---|---|---|
+| PostgreSQL | 16 | The schema uses only standard features |
+| Valkey | 8 | One primary address. No TLS, username or cluster support |
+| Redis | Not tested | Pipewave uses `GETDEL` and `LPOP` with a count, which exist since Redis 6.2 |
+| NATS with JetStream | 2.11 | Only for [callbacks over pub/sub](/docs/server/pubsub/) in server mode |
+| DynamoDB | [Known limits](/docs/architecture/adapters/#dynamodb) | Presence and replay do not work in %GO_VERSION%. Use PostgreSQL |
+
+## Database schema
+
+%GO_VERSION% needs schema version 2. It adds a `devices` table for push notifications, and
+needs it even when push is disabled.
+
+| `AUTO_MIGRATION` | What happens at start |
+|---|---|
+| `true` | The schema is created or upgraded |
+| `false`, schema is current | Nothing |
+| `false`, empty database or older schema | **The process panics** with `postgres: migration has not been run yet` |
+
+On an empty database with `AUTO_MIGRATION: true`, start one container first. If several start at
+the same moment, one can panic with a `duplicate key` error while both create the schema.
+Starting it again fixes that.
+
+With `false`, the panic happens inside `pipewave.New`, so
+[`RunMigration()`](/docs/embedded/module-api/run-migration/) cannot help: it is a method of
+the value that `New` would have returned. Two ways to upgrade:
+
+- **Start one container with `AUTO_MIGRATION: true`**, then return to `false`.
+- **Upgrade by hand** from version 1, then start with `false`:
+
+```sql
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS devices (
+    token        TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL,
+    platform     TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices (user_id);
+CREATE INDEX IF NOT EXISTS idx_devices_last_seen_at ON devices (last_seen_at);
+
+UPDATE schema_version SET version = 2, updated_at = NOW() WHERE id = 1 AND version = 1;
+
+COMMIT;
+```
+
+Running containers check the schema only at start, so old ones keep working after the
+upgrade. They cannot be **restarted**, because a release that finds a newer schema than its
+own also refuses to start.
+
+## Upgrading
+
+From `v0.1.x` to %GO_VERSION%, plan one switch for servers and clients together.
+
+<Steps>
+<Step>
+
+### Prepare the client
+
+Install the %SDK_VERSION% packages and build your frontend, but do not release it yet.
+
+</Step>
+<Step>
+
+### Check the configuration
+
+Compare your settings with the [table below](#changes-from-v01x).
+
+</Step>
+<Step>
+
+### Upgrade the database
+
+Use one of the two ways [above](#database-schema).
+
+</Step>
+<Step>
+
+### Replace all servers
+
+Stop the old containers and start the new ones. Do not run both versions behind one load
+balancer: a client would work or fail depending on where it connects, and messages that an
+old container stored for replay are in the old format.
+
+</Step>
+<Step>
+
+### Release the frontend at the same moment
+
+Tabs that are still open run the old client and stay disconnected until they are reloaded.
+If you can, show a "please reload" notice from your own code first.
+
+</Step>
+</Steps>
+
+Mobile apps and other clients that you cannot update at once need the old server for as long
+as they are in use. Run it as a separate deployment, with its own database, Valkey database
+and hostname.
+
+### Rolling back
+
+Go back with the frontend and the servers together. An old server refuses to start on schema
+version 2, so reset the number first. The extra table does no harm:
+
+```sql
+UPDATE schema_version SET version = 1, updated_at = NOW() WHERE id = 1 AND version = 2;
+```
+
+### Changes from v0.1.x
+
+| Area | Change | What to do |
+|---|---|---|
+| `SendToUser` in Go | Accepts options, `opts ...SendOpt` | Calls compile unchanged. Update your own mocks and interfaces |
+| `ModuleDelivery`, `ExportedServices` | New methods for metrics and push devices | Update your own mocks |
+| `PING_CHECKER` | Keys are now `PING_IDLE_AFTER` and `PONG_TIMEOUT`. They used to be read from `HEARTBEAT_CUTOFF` and `PENDING_MSG_TTL` inside this block | Rename them |
+| `WORKER_POOL` | Default `BUFFER` is 4096 instead of 64, and the thresholds follow it | Remove small values you copied from the old defaults |
+| `DYNAMODB.TABLES` | `DEVICE` added. `FCM_DEVICE`, `GROUP`, `USER_GROUP` and the `NOTI` tables removed | Delete the unused keys |
+| `METRICS`, `PUSH`, `MAX_CONNECTIONS` | New, and off by default | Nothing |
+
+[Configuration](/docs/embedded/configuration/) has every setting.
+
+## Stability
+
+Pipewave is in pre-release. Interfaces may change between releases, so pin exact versions of
+the Go module, the npm packages and the container image, and read this page before you
+upgrade.
+
+## Related
+
+- [Choosing a package](/docs/sdk/choosing-a-package/)
+- [Wire protocol](/docs/reference/wire-protocol/#versioning)
+- [Installation](/docs/getting-started/installation/)

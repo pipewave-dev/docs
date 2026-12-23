@@ -1,0 +1,107 @@
+---
+title: Choosing a package
+description: Pick between @pipewave/react, vue, vanilla and core, install the right version, and see which features each package has.
+---
+
+Install one package: the adapter for your framework. `@pipewave/react` is for React
+17 or newer, `@pipewave/vue` for Vue 3, and `@pipewave/vanilla` for everything else. All of them wrap the same client,
+`@pipewave/core`, and install it for you.
+
+| Your project | Install |
+|---|---|
+| React 17 or newer | [`@pipewave/react`](/docs/sdk/react/) |
+| Vue 3 or Nuxt | [`@pipewave/vue`](/docs/sdk/vue/) |
+| No framework, or Svelte, Solid, Angular | [`@pipewave/vanilla`](/docs/sdk/vanilla/) |
+| You are writing your own adapter | [`@pipewave/core`](/docs/sdk/core/) |
+
+## Install
+
+This example installs the React package. Swap in the name you picked above.
+
+<Tabs items={['npm', 'pnpm', 'yarn', 'bun']}>
+<Tab value="npm">
+
+```bash
+npm install @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="pnpm">
+
+```bash
+pnpm add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="yarn">
+
+```bash
+yarn add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+<Tab value="bun">
+
+```bash
+bun add @pipewave/react@%SDK_VERSION%
+```
+
+</Tab>
+</Tabs>
+
+<Callout type="warn" title="Keep the version in the command">
+Without a version, npm installs its `latest` tag. During the pre-release that tag points
+to an older build with a different wire format, which cannot talk to the current backend.
+See [compatibility](/docs/reference/compatibility/).
+</Callout>
+
+If you import from `@pipewave/core` directly (for a type such as `PipewaveSendArgs`), add
+it to your own dependencies at the same version. pnpm and Yarn PnP do not let you import
+a package you have not declared.
+
+## Requirements
+
+| Package | Peer dependencies |
+|---|---|
+| `@pipewave/react` | `react` and `react-dom` `^17.0.0 \|\| ^18.0.0 \|\| ^19.0.0 \|\| ^20.0.0` |
+| `@pipewave/vue` | `vue` `^3.0.0` |
+| `@pipewave/vanilla` | none |
+| `@pipewave/core` | none |
+
+- **Modules:** every package is ESM only. `require()` is not supported.
+- **TypeScript:** 5.7 or newer, with `"moduleResolution": "bundler"` (the default in Vite
+  and Next.js templates). The bundled types do not resolve under `node16` or `nodenext`.
+- **Browser:** needs `WebSocket`, `fetch` and `crypto.getRandomValues`. Examples on this
+  site create ids with `crypto.randomUUID()`, which browsers only expose on `https://`
+  pages and on `localhost`. When you test through a LAN address such as
+  `http://192.168.1.20`, generate ids another way, for example with the `uuid` package.
+- **Payload codec:** none is required. Payloads are `Uint8Array`, so you can use
+  `TextEncoder`, JSON, MessagePack, Protobuf or anything else.
+
+## Feature matrix
+
+| | react | vue | vanilla / core |
+|---|---|---|---|
+| Setup | `<PipewaveProvider>` | `createPipewavePlugin()` | `createPipewave()` |
+| Connects | when a hook mounts | when a composable mounts | when you call `connect()` |
+| Send, subscribe, wait for a reply | hooks | composables | methods |
+| Latest message and message history | yes | yes | write your own |
+| Connection status | re-renders | refs | `onStatusChange` |
+| Active transport | updates with status | [read once per mount](/docs/sdk/vue/#usepipewaveconnectioninfo) | `getTransport()`, `onTransportChange` |
+| Lifecycle events (`onOpen`, `onData`, `onMaxRetry`, …) | `eventHandler` prop | not available | `on*` methods |
+| [Debug panel](/docs/guides/debug-panel/) | yes | no | no |
+| Error boundary | yes | use Vue's `errorCaptured` | not applicable |
+
+WebSocket, long-polling fallback, retries, acknowledgements and the wire protocol live in
+core, so they behave the same in every package.
+
+There is no push-notification or device-registration API in these packages. Call the
+backend endpoint yourself, as shown in
+[push notifications](/docs/guides/push-notifications/).
+
+## Related
+
+- [Errors and reconnection](/docs/sdk/errors-and-reconnection/): add this before you ship
+- [Embedded quickstart](/docs/getting-started/quickstart-embedded/) and
+  [server quickstart](/docs/getting-started/quickstart-server/)
+- [Custom client](/docs/guides/custom-client/), if no package fits your platform

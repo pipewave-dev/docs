@@ -13,10 +13,13 @@
   "dependencies": {
     "fumadocs-core": "16.14.3",
     "fumadocs-mdx": "15.3.1",
+    "fumadocs-openapi": "11.2.4",
     "fumadocs-ui": "16.14.3",
+    "mermaid": "13.0.0",
     "next": "16.3.2",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
+    "yaml": "^2.9.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {

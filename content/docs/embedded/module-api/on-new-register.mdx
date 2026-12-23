@@ -1,44 +1,98 @@
 ---
 title: "OnNewRegister"
-description: OnNewRegister registers a callback invoked whenever a new WebSocket connection is established, with support for registering and later deregistering by key.
+description: OnNewRegister gives you a registry of callbacks that run for each new connection. Add and remove them by key, write a welcome message to the connection, or refuse it.
 ---
 
-`OnNewRegister` lets you register a callback that runs each time a new connection is
-opened, keyed by a name you supply so it can be deregistered later. Use it for
-per-connection setup such as metrics or attaching application-level state.
+`OnNewRegister` returns a registry of callbacks for new connections. You can add and remove callbacks
+at any time, and each one receives the connection itself, so it can write to the client. If you need
+only one check for the whole process, [`Fns.OnNewConnection`](/docs/embedded/lifecycle-hooks/) is
+simpler.
 
-```go
-onNew := h.i.Services().OnNewRegister()
+## Signature
 
-onNew.Register("my-key", func(conn wsSv.WebsocketConn) error {
-    // Called each time a new connection is opened
-    return nil
-})
-
-// Remove the callback when no longer needed
-onNew.Deregister("my-key")
+```go title="Signature"
+OnNewRegister() wsSv.OnNewStuffFn
 ```
 
-Each registered callback receives the new `WebsocketConn`. Returning an error from the callback rejects the connection — Pipewave closes the socket and responds `500` with your error text as the body.
-
-## The key is a named type
+`wsSv` is `github.com/pipewave-dev/go-pkg/core/service/websocket`. The registry has these methods:
 
 ```go
-type OnNewWsKeyName string
+type OnNewStuffFn interface {
+    Register(key OnNewWsKeyName, fn func(conn WebsocketConn) error)
+    Deregister(key OnNewWsKeyName)
 
-Register(key OnNewWsKeyName, fn func(conn WebsocketConn) error)
-Deregister(key OnNewWsKeyName)
+    Do(conn WebsocketConn) error // called by Pipewave
+}
 ```
 
-Untyped string literals like `"my-key"` work because Go converts them implicitly. A `string` **variable** does not — convert it explicitly:
+## Parameters
 
-```go
-key := buildKey(tenantID)                  // string
-onNew.Register(wsSv.OnNewWsKeyName(key), fn) // conversion required
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `wsSv.OnNewWsKeyName` | Name of the callback. Registering the same key again replaces the callback. A string constant converts by itself, a `string` variable needs `wsSv.OnNewWsKeyName(name)` |
+| `fn` | `func(conn wsSv.WebsocketConn) error` | Runs for each new connection. A non-nil error refuses it |
+
+The keys `NewConnection` and `FnsProvided` belong to Pipewave. Never register or remove them.
+
+### `WebsocketConn`
+
+| Method | Use |
+|---|---|
+| `Auth()` | `UserID`, `InstanceID` and `Metadata` of the client |
+| `CoreType()` | `voWs.WsCoreGobwas` or `voWs.WsCoreLongPolling` |
+| `Send(ctx, frame []byte) error` | Writes an **encoded frame**, not a bare payload. See the example |
+| `Close()` | Closes the connection |
+| `Ping()` | Checks an idle WebSocket. Pipewave does this for you |
+
+## Behaviour
+
+- Callbacks run for WebSocket and long polling, on the instance that accepted the connection. Every
+  reconnect counts as a new connection.
+- They run one after the other **in no fixed order**, Pipewave's own registration among them. The
+  session may not be registered yet, so `SendToSession` or `SendToUser` from here can miss it. Write
+  to `conn` instead.
+- They delay the connection until they return. Start a goroutine for slow work.
+- A returned error refuses the connection, with the
+  [same limits as `OnNewConnection`](/docs/embedded/lifecycle-hooks/#onnewconnection).
+
+## Example
+
+Greet every client with its instance ID. `WrapperBytesToWebsocketResponse` encodes the frame:
+
+```go title="welcome.go"
+package app
+
+import (
+    "context"
+    "time"
+
+    "github.com/google/uuid"
+    pipewave "github.com/pipewave-dev/go-pkg"
+    wsSv "github.com/pipewave-dev/go-pkg/core/service/websocket"
+)
+
+func RegisterWelcome(pw pipewave.ModuleDelivery) {
+    pw.Services().OnNewRegister().Register("welcome", func(conn wsSv.WebsocketConn) error {
+        ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+        defer cancel()
+
+        frame := wsSv.WrapperBytesToWebsocketResponse(
+            uuid.NewString(),               // message ID
+            "",                             // not a reply to a request
+            "WELCOME",                      // message type
+            []byte(conn.Auth().InstanceID), // payload
+        )
+        return conn.Send(ctx, frame)
+    })
+}
+
+func RemoveWelcome(pw pipewave.ModuleDelivery) {
+    pw.Services().OnNewRegister().Deregister("welcome")
+}
 ```
 
-Registration is keyed, so re-registering the same key replaces the previous callback rather than adding a second one.
+## Related
 
-> If you only need one connection hook for the lifetime of the process, `OnNewConnection` on [`types.Fns`](/docs/embedded/lifecycle-hooks/) is simpler — it registers into this same registry for you.
-
-> **Live example:** [`go-embedded-example/02-hooks-demo`](https://github.com/pipewave-dev/example/tree/main/go-embedded-example/02-hooks-demo) is the runnable demo covering this API.
+- [OnCloseRegister](/docs/embedded/module-api/on-close-register/)
+- [Lifecycle hooks](/docs/embedded/lifecycle-hooks/)
+- [Hooks example](/docs/examples/hooks/)
